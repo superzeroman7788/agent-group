@@ -197,6 +197,20 @@ def init_db(conn: sqlite3.Connection, config: dict | None = None) -> None:
             decided_at TEXT
         );
 
+        -- 结果验证卡:任务完成后,把产出翻译成老板能懂的东西(不是代码)
+        CREATE TABLE IF NOT EXISTS results (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_id TEXT NOT NULL,
+            task_id INTEGER NOT NULL,
+            verdict TEXT NOT NULL DEFAULT '',
+            test_status TEXT NOT NULL DEFAULT 'none',
+            test_detail TEXT NOT NULL DEFAULT '',
+            preview TEXT NOT NULL DEFAULT '',
+            diff TEXT NOT NULL DEFAULT '',
+            verifier TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL
+        );
+
         CREATE INDEX IF NOT EXISTS idx_messages_project_status
         ON messages(project_id, status, id DESC);
 
@@ -205,6 +219,9 @@ def init_db(conn: sqlite3.Connection, config: dict | None = None) -> None:
 
         CREATE INDEX IF NOT EXISTS idx_tasks_project
         ON tasks(project_id, id DESC);
+
+        CREATE INDEX IF NOT EXISTS idx_results_project
+        ON results(project_id, id DESC);
         """
     )
     if config is not None:
@@ -382,6 +399,53 @@ def decide_task(conn, task_id, status, decided_by="you") -> None:
 
 
 # --------------------------------------------------------------------------- #
+# Results (结果验证卡:靠结果验收,不读代码)
+# --------------------------------------------------------------------------- #
+
+TEST_STATUSES = ("pass", "fail", "none")
+
+
+def add_result(conn, task_id, verdict, test_status="none", test_detail="",
+               preview="", diff="", verifier="") -> int:
+    if test_status not in TEST_STATUSES:
+        raise ValueError(f"test status must be one of {TEST_STATUSES}")
+    task = conn.execute(
+        "SELECT project_id, assignee, title FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    if task is None:
+        raise ValueError(f"task {task_id} does not exist")
+    cur = conn.execute(
+        """
+        INSERT INTO results(project_id, task_id, verdict, test_status, test_detail,
+                            preview, diff, verifier, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (task["project_id"], task_id, verdict, test_status, test_detail,
+         preview, diff, verifier, utc_now()))
+    # Completing a task -> mark done + show "完成" on the assignee's lane.
+    conn.execute("UPDATE tasks SET status = 'done', decided_at = ? WHERE id = ?",
+                 (utc_now(), task_id))
+    record_event(conn, task["project_id"], task["assignee"], "done", task["title"],
+                 None, commit=False)
+    conn.commit()
+    return int(cur.lastrowid)
+
+
+def list_results(conn, project_id, limit=50) -> list[dict]:
+    """Latest result per task, with the task's title/assignee/level for the card."""
+    rows = conn.execute(
+        """
+        SELECT r.*, t.title AS task_title, t.assignee AS assignee,
+               t.action_class AS action_class, t.level AS level, t.goal_id AS goal_id
+        FROM results r
+        JOIN tasks t ON t.id = r.task_id
+        WHERE r.project_id = ?
+          AND r.id IN (SELECT MAX(id) FROM results GROUP BY task_id)
+        ORDER BY r.id DESC LIMIT ?
+        """, (project_id, limit))
+    return [row_to_dict(r) for r in rows]
+
+
+# --------------------------------------------------------------------------- #
 # Events
 # --------------------------------------------------------------------------- #
 
@@ -460,6 +524,7 @@ def list_state(conn: sqlite3.Connection, project_id: str, agent: str | None = No
         "plan": plan,
         "awaiting_tasks": awaiting_tasks,
         "policies": list_policies(conn, project_id),
+        "results": list_results(conn, project_id),
     }
 
 
@@ -645,6 +710,19 @@ class BoardHandler(BaseHTTPRequestHandler):
                         decide_task(conn, task_id,
                                     "approved" if action == "approve" else "rejected")
                         self.send_json({"ok": True})
+                        return
+                    if action == "result":
+                        payload = self.read_json()
+                        result_id = add_result(
+                            conn, task_id,
+                            verdict=str(payload.get("verdict", "")).strip(),
+                            test_status=str(payload.get("test_status", "none")),
+                            test_detail=str(payload.get("test_detail", "")),
+                            preview=str(payload.get("preview", "")),
+                            diff=str(payload.get("diff", "")),
+                            verifier=str(payload.get("verifier", "")),
+                        )
+                        self.send_json({"id": result_id})
                         return
                 if len(parts) == 4 and parts[:2] == ["api", "messages"]:
                     message_id = int(parts[2])

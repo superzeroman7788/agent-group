@@ -124,6 +124,23 @@ h1 { margin: 0; font-size: clamp(32px, 5vw, 60px); line-height: .92; max-width: 
 .policy-row .pr-label { width: 130px; font-weight: 700; }
 .policy-row .pr-reason { color: var(--muted); font-size: 12px; }
 
+/* 结果验收卡 */
+.results { display: grid; gap: 10px; }
+.rcard { border: 1px solid var(--line); background: var(--panel); padding: 14px; box-shadow: 3px 3px 0 rgba(27,37,49,.07); }
+.r-task { font: 700 12px/1.2 var(--mono); color: var(--muted); margin-bottom: 8px; }
+.r-verdict { font-size: 16px; line-height: 1.5; font-weight: 700; margin-bottom: 10px; }
+.r-meta { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; color: var(--muted); font-size: 13px; }
+.tbadge { display: inline-block; font: 700 12px/1 var(--sans); padding: 5px 9px; color: var(--light); }
+.t-pass { background: var(--green); }
+.t-fail { background: var(--red); }
+.t-none { background: var(--muted); }
+.r-preview { margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--line); font-size: 14px; }
+.r-preview a { color: var(--blue); }
+.r-diff { margin-top: 10px; }
+.r-diff summary { cursor: pointer; font: 700 12px/1 var(--sans); color: var(--muted); padding: 4px 0; }
+.r-diff pre { margin: 8px 0 0; padding: 10px; background: #1b2530; color: #cdd6e2;
+  overflow: auto; font: 12px/1.5 var(--mono); max-height: 320px; }
+
 /* 下方两栏 */
 .grid { display: grid; grid-template-columns: minmax(340px, 1fr) minmax(340px, 1fr) minmax(300px, 360px); gap: 14px; align-items: start; }
 .column { min-height: 360px; border: 1px solid var(--line); background: rgba(246,249,252,.8); }
@@ -238,12 +255,15 @@ textarea { min-height: 96px; resize: vertical; }
             <option value="urgent">紧急</option>
           </select>
         </div>
-        <div class="field"><label class="fl">标题</label><input name="subject" placeholder="例如:请 agent-b 看看新的接口提案"></div>
+        <div class="field"><label class="fl">标题</label><input name="subject" placeholder="例如:请后端看看新的接口提案"></div>
         <div class="field"><label class="fl">内容</label><textarea name="body" required placeholder="你在这里发出的内容会直接送达,不经过等待。"></textarea></div>
         <button class="btn primary" type="submit">发出(直接送达)</button>
       </form>
     </section>
   </section>
+
+  <div class="section-label">结果验收 · 靠结果判断对不对,不用读代码</div>
+  <section id="results" class="results"></section>
 </main>
 <div class="toast" id="toast"></div>
 <script>
@@ -251,6 +271,7 @@ const $ = (id) => document.getElementById(id);
 let state = { agents: [], pending: [], approved: [], rejected: [], counts: {} };
 let humanName = "you";
 let currentProject = null;
+let openDiffs = new Set();   // 记住哪些 diff 被展开,刷新时不收起
 
 // 消息类型的中文标签(内部值保持英文,显示用中文)
 const KIND_LABELS = { note: "普通", question: "提问", action: "指令", urgent: "紧急" };
@@ -350,6 +371,48 @@ function messageCard(message, pending) {
     </article>`;
 }
 
+const TEST_META = {
+  pass: { label: "测试通过", cls: "t-pass" },
+  fail: { label: "测试未过", cls: "t-fail" },
+  none: { label: "无测试",   cls: "t-none" },
+};
+
+function previewHtml(p) {
+  if (/^https?:\/\//i.test(p)) {
+    return `<a href="${escapeHtml(p)}" target="_blank" rel="noopener">${escapeHtml(p)}</a>`;
+  }
+  return escapeHtml(p);
+}
+
+function resultCard(r) {
+  const t = TEST_META[r.test_status] || TEST_META.none;
+  return `
+    <article class="rcard">
+      <div class="r-task">任务:${escapeHtml(r.task_title)} · 交给 ${escapeHtml(r.assignee)}</div>
+      <div class="r-verdict">${escapeHtml(r.verdict || "(还没有结论)")}</div>
+      <div class="r-meta">
+        <span class="tbadge ${t.cls}">${t.label}</span>
+        ${r.test_detail ? `<span>${escapeHtml(r.test_detail)}</span>` : ""}
+        ${r.verifier ? `<span>审核:${escapeHtml(r.verifier)}</span>` : ""}
+      </div>
+      ${r.preview ? `<div class="r-preview">产出预览:${previewHtml(r.preview)}</div>` : ""}
+      ${r.diff ? `<details class="r-diff" data-task="${r.task_id}" ${openDiffs.has(r.task_id) ? "open" : ""}><summary>看代码 diff(技术视图,默认隐藏)</summary><pre>${escapeHtml(r.diff)}</pre></details>` : ""}
+    </article>`;
+}
+
+function renderResults() {
+  const results = state.results || [];
+  $("results").innerHTML = results.length
+    ? results.map(resultCard).join("")
+    : `<div class="empty">还没有完成的任务。成员做完并提交结果后,这里会出现人话验证卡。</div>`;
+  $("results").querySelectorAll("details.r-diff").forEach((d) => {
+    d.addEventListener("toggle", () => {
+      const id = Number(d.dataset.task);
+      if (d.open) openDiffs.add(id); else openDiffs.delete(id);
+    });
+  });
+}
+
 function taskCard(t, gate) {
   const lv = LEVEL_META[t.level] || { label: t.level, cls: "" };
   return `
@@ -414,6 +477,7 @@ function render() {
   $("target").innerHTML = options.join("");
 
   renderDirector();
+  renderResults();
 }
 
 async function decideTask(id, action) {

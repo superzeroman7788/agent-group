@@ -123,6 +123,16 @@ def cmd_policy_list(args: argparse.Namespace) -> None:
         print(f"  {p['label']:<14} → {room.LEVEL_LABELS[p['level']]:<6} ({p['reason']})")
 
 
+def cmd_result(args: argparse.Namespace) -> None:
+    body_diff = sys.stdin.read() if args.diff == "-" else args.diff
+    conn, _ = _conn(args)
+    result_id = room.add_result(
+        conn, args.id, verdict=args.verdict, test_status=args.test_status,
+        test_detail=args.test_detail, preview=args.preview, diff=body_diff,
+        verifier=args.verifier)
+    print(f"已提交任务 #{args.id} 的结果验证卡(#{result_id}),任务标记完成")
+
+
 def cmd_task(args: argparse.Namespace) -> None:
     conn, config = _conn(args)
     project = _resolve_project(config, args.project)
@@ -195,6 +205,16 @@ def build_parser() -> argparse.ArgumentParser:
     task.add_argument("task_action", choices=["list", "approve", "reject"])
     task.add_argument("id", type=int, nargs="?")
     task.set_defaults(func=cmd_task)
+
+    result = sub.add_parser("result", help="Submit a plain-language verification card for a task")
+    result.add_argument("id", type=int)
+    result.add_argument("--verdict", required=True, help="大白话结论")
+    result.add_argument("--test", dest="test_status", choices=["pass", "fail", "none"], default="none")
+    result.add_argument("--test-detail", dest="test_detail", default="")
+    result.add_argument("--preview", default="", help="产出预览(链接或一句话)")
+    result.add_argument("--diff", default="", help="原始 diff(默认折叠,'-' 读 stdin)")
+    result.add_argument("--by", dest="verifier", default="", help="审核人/完成人")
+    result.set_defaults(func=cmd_result)
 
     approve = sub.add_parser("approve", help="Approve a pending message")
     approve.add_argument("id", type=int)
