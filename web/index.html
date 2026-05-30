@@ -99,6 +99,31 @@ h1 { margin: 0; font-size: clamp(32px, 5vw, 60px); line-height: .92; max-width: 
 .evt-blocked  { background: var(--red); }
 .agent-dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; border: 1px solid rgba(0,0,0,.18); }
 
+/* Director */
+.director { border: 1px solid var(--line); background: rgba(246,249,252,.82); padding: 14px; }
+.goalbar { display: flex; gap: 10px; margin-bottom: 12px; }
+.goalbar input { flex: 1; }
+.goalbar .btn { white-space: nowrap; }
+.plan-summary { color: var(--ink); font: 700 14px/1.5 var(--sans); margin-bottom: 10px; }
+.plan-summary .muted { color: var(--muted); font-weight: 400; }
+.plan { display: grid; gap: 8px; }
+.task { display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  border: 1px solid var(--line); background: var(--panel); padding: 10px 12px; }
+.task.gate { border-color: rgba(151,56,74,.42); background: #f4eaec; }
+.t-title { font-weight: 700; }
+.t-assignee { color: var(--muted); font: 12px/1 var(--mono); }
+.t-reason { flex-basis: 100%; color: var(--muted); font-size: 12px; }
+.lvl { display: inline-block; font: 700 11px/1 var(--sans); padding: 4px 7px; color: var(--light); }
+.lvl-auto { background: var(--green); }
+.lvl-notify { background: var(--blue); }
+.lvl-approve { background: var(--red); }
+.policy { margin-top: 12px; }
+.policy summary { cursor: pointer; font: 700 12px/1 var(--sans); color: var(--muted); padding: 4px 0; }
+.policy-table { margin-top: 8px; display: grid; gap: 5px; }
+.policy-row { display: flex; align-items: center; gap: 10px; font-size: 13px; }
+.policy-row .pr-label { width: 130px; font-weight: 700; }
+.policy-row .pr-reason { color: var(--muted); font-size: 12px; }
+
 /* 下方两栏 */
 .grid { display: grid; grid-template-columns: minmax(340px, 1fr) minmax(340px, 1fr) minmax(300px, 360px); gap: 14px; align-items: start; }
 .column { min-height: 360px; border: 1px solid var(--line); background: rgba(246,249,252,.8); }
@@ -175,6 +200,20 @@ textarea { min-height: 96px; resize: vertical; }
   <div class="section-label">成员泳道 · 每个成员现在在做什么</div>
   <section class="lanes" id="lanes"></section>
 
+  <div class="section-label">Director · 给个目标,它来拆解 + 分派 + 定档</div>
+  <section class="director">
+    <form id="goalForm" class="goalbar">
+      <input id="goalInput" name="goal" placeholder="用大白话写个目标,例如:做一个提醒分类功能并上线">
+      <button class="btn primary" type="submit">交给 Director</button>
+    </form>
+    <div id="planSummary" class="plan-summary"></div>
+    <div id="plan" class="plan"></div>
+    <details class="policy">
+      <summary>本项目委托策略表(只读)</summary>
+      <div id="policyTable" class="policy-table"></div>
+    </details>
+  </section>
+
   <div class="section-label">你的闸门 · 等你确认 / 已送达 / 你来发话</div>
   <section class="grid">
     <section class="column">
@@ -215,6 +254,12 @@ let currentProject = null;
 
 // 消息类型的中文标签(内部值保持英文,显示用中文)
 const KIND_LABELS = { note: "普通", question: "提问", action: "指令", urgent: "紧急" };
+// 委托三档
+const LEVEL_META = {
+  auto:    { label: "自主",     cls: "lvl-auto" },
+  notify:  { label: "事后通知", cls: "lvl-notify" },
+  approve: { label: "事前批准", cls: "lvl-approve" },
+};
 // 五种有意义的事件
 const EVENT_META = {
   awaiting: { label: "等你确认", cls: "evt-awaiting" },
@@ -305,8 +350,47 @@ function messageCard(message, pending) {
     </article>`;
 }
 
+function taskCard(t, gate) {
+  const lv = LEVEL_META[t.level] || { label: t.level, cls: "" };
+  return `
+    <div class="task ${gate ? "gate" : ""}">
+      <span class="t-title">${escapeHtml(t.title)}</span>
+      <span class="t-assignee">→ ${escapeHtml(t.assignee)}</span>
+      <span class="lvl ${lv.cls}">${lv.label}</span>
+      <span class="t-reason">${escapeHtml(t.reason)}</span>
+      ${gate ? `
+        <div class="actions">
+          <button class="btn good" onclick="decideTask(${t.id}, 'approve')">批准开工</button>
+          <button class="btn bad" onclick="decideTask(${t.id}, 'reject')">拒绝</button>
+        </div>` : ""}
+    </div>`;
+}
+
+function renderDirector() {
+  const plan = state.plan || [];
+  if (state.goal && plan.length) {
+    const c = { auto: 0, notify: 0, approve: 0 };
+    plan.forEach((t) => { c[t.level] = (c[t.level] || 0) + 1; });
+    $("planSummary").innerHTML = `目标:${escapeHtml(state.goal.text)}　`
+      + `<span class="muted">拆成 ${plan.length} 个任务 · 自主 ${c.auto} · 事后通知 ${c.notify} · 等你批准 ${c.approve}</span>`;
+    $("plan").innerHTML = plan.map((t) => taskCard(t, false)).join("");
+  } else {
+    $("planSummary").innerHTML = `<span class="muted">还没有目标。在上面写一个,交给 Director 拆解。</span>`;
+    $("plan").innerHTML = "";
+  }
+  $("policyTable").innerHTML = (state.policies || []).map((p) => {
+    const lv = LEVEL_META[p.level] || { label: p.level, cls: "" };
+    return `<div class="policy-row">
+      <span class="pr-label">${escapeHtml(p.label)}</span>
+      <span class="lvl ${lv.cls}">${lv.label}</span>
+      <span class="pr-reason">${escapeHtml(p.reason)}</span>
+    </div>`;
+  }).join("");
+}
+
 function render() {
-  $("countPending").textContent = state.counts.pending || 0;
+  const awaitingTasks = state.awaiting_tasks || [];
+  $("countPending").textContent = (state.counts.pending || 0) + awaitingTasks.length;
   $("countApproved").textContent = state.counts.approved || 0;
   $("countRejected").textContent = state.counts.rejected || 0;
   const workers = state.agents.filter((a) => !a.is_human);
@@ -316,9 +400,9 @@ function render() {
     ? workers.map(laneCard).join("")
     : `<div class="empty">还没有任何成员。</div>`;
 
-  $("pending").innerHTML = state.pending.length
-    ? state.pending.map((m) => messageCard(m, true)).join("")
-    : `<div class="empty">现在没有需要你确认的消息。</div>`;
+  const gateHtml = awaitingTasks.map((t) => taskCard(t, true)).join("")
+    + state.pending.map((m) => messageCard(m, true)).join("");
+  $("pending").innerHTML = gateHtml || `<div class="empty">现在没有需要你确认的事。</div>`;
 
   $("approved").innerHTML = state.approved.length
     ? state.approved.map((m) => messageCard(m, false)).join("")
@@ -328,7 +412,28 @@ function render() {
     workers.map((a) => `<option value="${escapeHtml(a.name)}">${escapeHtml(a.name)}</option>`)
   );
   $("target").innerHTML = options.join("");
+
+  renderDirector();
 }
+
+async function decideTask(id, action) {
+  await api(`/api/tasks/${id}/${action}`, { method: "POST", body: "{}" });
+  toast(action === "approve" ? `已批准任务 #${id}` : `已拒绝任务 #${id}`);
+  await refresh();
+}
+
+document.getElementById("goalForm").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const goal = $("goalInput").value.trim();
+  if (!goal || !currentProject) return;
+  await api("/api/director/plan", {
+    method: "POST",
+    body: JSON.stringify({ project: currentProject, goal }),
+  });
+  $("goalInput").value = "";
+  toast("Director 已拆解");
+  await refresh();
+});
 
 async function loadProjects() {
   const data = await api("/api/projects");

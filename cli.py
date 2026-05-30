@@ -26,6 +26,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from core import room  # noqa: E402
+from core import director  # noqa: E402
 
 
 def _conn(args: argparse.Namespace):
@@ -101,6 +102,40 @@ def cmd_pending(args: argparse.Namespace) -> None:
     print(json.dumps(state["pending"], ensure_ascii=False, indent=2))
 
 
+def cmd_director_plan(args: argparse.Namespace) -> None:
+    conn, config = _conn(args)
+    project = _resolve_project(config, args.project)
+    result = director.plan(conn, project, args.goal)
+    print(f"[{project}] 目标:{result['goal']}")
+    print(f"拆出 {len(result['tasks'])} 个任务:")
+    for t in result["tasks"]:
+        print(f"  #{t['id']} 「{t['title']}」→ {t['assignee']}  "
+              f"[{room.LEVEL_LABELS[t['level']]}]  {t['reason']}")
+    s = result["summary"]
+    print(f"简表:自主 {s['auto']} · 事后通知 {s['notify']} · 等你批准 {s['approve']}")
+
+
+def cmd_policy_list(args: argparse.Namespace) -> None:
+    conn, config = _conn(args)
+    project = _resolve_project(config, args.project)
+    print(f"[{project}] 委托策略表:")
+    for p in room.list_policies(conn, project):
+        print(f"  {p['label']:<14} → {room.LEVEL_LABELS[p['level']]:<6} ({p['reason']})")
+
+
+def cmd_task(args: argparse.Namespace) -> None:
+    conn, config = _conn(args)
+    project = _resolve_project(config, args.project)
+    if args.task_action == "list":
+        goal = room.latest_goal(conn, project)
+        tasks = room.list_tasks(conn, project, goal_id=goal["id"]) if goal else []
+        print(json.dumps(tasks, ensure_ascii=False, indent=2))
+    else:
+        room.decide_task(conn, args.id, "approved" if args.task_action == "approve" else "rejected")
+        label = "批准" if args.task_action == "approve" else "拒绝"
+        print(f"已{label}任务 #{args.id}")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="指挥看板:人工把关的多智能体中转 + 看板(项目感知)")
     parser.add_argument("--db", default=str(room.DEFAULT_DB), help="SQLite database path")
@@ -144,6 +179,22 @@ def build_parser() -> argparse.ArgumentParser:
 
     pending = sub.add_parser("pending", help="List messages awaiting human approval")
     pending.set_defaults(func=cmd_pending)
+
+    director_p = sub.add_parser("director", help="Director: break a goal into tasks + assign + gate")
+    director_sub = director_p.add_subparsers(required=True)
+    plan = director_sub.add_parser("plan", help="Plan a goal")
+    plan.add_argument("--goal", required=True)
+    plan.set_defaults(func=cmd_director_plan)
+
+    policy = sub.add_parser("policy", help="Delegation policy table (per project)")
+    policy_sub = policy.add_subparsers(required=True)
+    policy_list = policy_sub.add_parser("list", help="Show the project's policy table")
+    policy_list.set_defaults(func=cmd_policy_list)
+
+    task = sub.add_parser("task", help="List or decide Director tasks")
+    task.add_argument("task_action", choices=["list", "approve", "reject"])
+    task.add_argument("id", type=int, nargs="?")
+    task.set_defaults(func=cmd_task)
 
     approve = sub.add_parser("approve", help="Approve a pending message")
     approve.add_argument("id", type=int)

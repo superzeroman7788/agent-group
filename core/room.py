@@ -35,6 +35,29 @@ DEFAULT_DB = REPO_ROOT / ".data" / "agent-group.sqlite"
 
 EVENT_TYPES = ("awaiting", "sent", "received", "done", "blocked")
 
+# 三档委托级别
+LEVELS = ("auto", "notify", "approve")
+
+# 动作类别 → 默认级别 + 大白话标签 + 闸门理由(按「可逆性×影响面×把握度」三轴拍的,默认保守)。
+# 每个项目可在 config 里覆盖个别动作的级别 —— 策略表按项目作用域。
+ACTION_META = {
+    "ask":               {"label": "提问 / 讨论",     "level": "auto",    "reason": "可逆、影响小 → 放手"},
+    "design":            {"label": "出方案 / 设计",   "level": "auto",    "reason": "可逆、随时能改 → 放手"},
+    "implement":         {"label": "普通写代码 / 实现", "level": "notify",  "reason": "普通代码可回滚,靠结果和测试把关 → 自主做,事后知会你"},
+    "test":              {"label": "跑测试 / 验证",   "level": "auto",    "reason": "只读验证 → 放手"},
+    "refactor":          {"label": "重构整理",        "level": "notify",  "reason": "不动契约的重构可回滚 → 自主做,事后知会你"},
+    # 结构性 / 契约性 / 决策性改动:即使技术可回滚也属高影响,别的成员都依赖它们。
+    "change_architecture": {"label": "改架构",            "level": "approve", "reason": "牵一发动全身、高影响 → 要你拍板"},
+    "change_schema":       {"label": "改数据库 schema",   "level": "approve", "reason": "表结构是契约,改坏波及所有成员 → 要你拍板"},
+    "change_contract":     {"label": "改接口契约 / 锁定决策", "level": "approve", "reason": "别的成员都依赖这些约定,坏改动代价远超回滚 → 要你拍板"},
+    "deploy":            {"label": "部署 / 上线",     "level": "approve", "reason": "不可逆 × 高影响 → 必须你批"},
+    "delete_data":       {"label": "删除 / 迁移数据", "level": "approve", "reason": "不可逆 → 必须你批"},
+    "external_message":  {"label": "对外发消息",      "level": "approve", "reason": "对外收不回 → 必须你批"},
+    "spend":             {"label": "花钱",           "level": "approve", "reason": "有真实代价 → 必须你批"},
+}
+
+LEVEL_LABELS = {"auto": "自主", "notify": "事后通知", "approve": "事前批准"}
+
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
@@ -107,6 +130,7 @@ def init_db(conn: sqlite3.Connection, config: dict | None = None) -> None:
             name TEXT NOT NULL,
             role TEXT NOT NULL DEFAULT '',
             color TEXT NOT NULL DEFAULT '#6d7480',
+            cost TEXT NOT NULL DEFAULT 'cheap',
             is_human INTEGER NOT NULL DEFAULT 0,
             current_task TEXT NOT NULL DEFAULT '',
             status_updated_at TEXT,
@@ -142,11 +166,45 @@ def init_db(conn: sqlite3.Connection, config: dict | None = None) -> None:
             created_at TEXT NOT NULL
         );
 
+        -- 委托策略表:每个项目各一份(策略表按项目作用域)
+        CREATE TABLE IF NOT EXISTS policies (
+            project_id TEXT NOT NULL,
+            action_class TEXT NOT NULL,
+            level TEXT NOT NULL DEFAULT 'approve',
+            PRIMARY KEY (project_id, action_class)
+        );
+
+        -- Director 接到的高层目标
+        CREATE TABLE IF NOT EXISTS goals (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_id TEXT NOT NULL,
+            text TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+
+        -- Director 拆出的任务
+        CREATE TABLE IF NOT EXISTS tasks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_id TEXT NOT NULL,
+            goal_id INTEGER NOT NULL,
+            title TEXT NOT NULL,
+            assignee TEXT NOT NULL,
+            action_class TEXT NOT NULL,
+            level TEXT NOT NULL,
+            status TEXT NOT NULL,
+            reason TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            decided_at TEXT
+        );
+
         CREATE INDEX IF NOT EXISTS idx_messages_project_status
         ON messages(project_id, status, id DESC);
 
         CREATE INDEX IF NOT EXISTS idx_events_project_agent
         ON events(project_id, agent, id DESC);
+
+        CREATE INDEX IF NOT EXISTS idx_tasks_project
+        ON tasks(project_id, id DESC);
         """
     )
     if config is not None:
@@ -167,23 +225,41 @@ def sync_config(conn: sqlite3.Connection, config: dict) -> None:
         )
         # The boss (human) is present in every project as the approval gate.
         _upsert_agent(conn, project["id"], human.get("name", "you"),
-                      human.get("role", "老板"), human.get("color", "#2f3b4a"), is_human=1)
+                      human.get("role", "老板"), human.get("color", "#2f3b4a"),
+                      cost="cheap", is_human=1)
         for agent in project["agents"]:
             _upsert_agent(conn, project["id"], agent["name"],
-                          agent.get("role", ""), agent.get("color", "#6d7480"), is_human=0)
+                          agent.get("role", ""), agent.get("color", "#6d7480"),
+                          cost=agent.get("cost", "cheap"), is_human=0)
+        _seed_policies(conn, project["id"], project.get("policies", {}))
     conn.commit()
 
 
-def _upsert_agent(conn, project_id, name, role, color, is_human=0) -> None:
+def _upsert_agent(conn, project_id, name, role, color, cost="cheap", is_human=0) -> None:
     conn.execute(
         """
-        INSERT INTO agents(project_id, name, role, color, is_human, created_at)
-        VALUES (?, ?, ?, ?, ?, ?)
+        INSERT INTO agents(project_id, name, role, color, cost, is_human, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(project_id, name) DO UPDATE SET
-            role = excluded.role, color = excluded.color, is_human = excluded.is_human
+            role = excluded.role, color = excluded.color,
+            cost = excluded.cost, is_human = excluded.is_human
         """,
-        (project_id, name, role, color, is_human, utc_now()),
+        (project_id, name, role, color, cost, is_human, utc_now()),
     )
+
+
+def _seed_policies(conn, project_id, overrides: dict) -> None:
+    """Seed the project's policy table from the conservative defaults, then apply
+    any per-project overrides from config (config is the source of truth here)."""
+    for action_class, meta in ACTION_META.items():
+        level = overrides.get(action_class, meta["level"])
+        if level not in LEVELS:
+            level = meta["level"]
+        conn.execute(
+            "INSERT INTO policies(project_id, action_class, level) VALUES (?, ?, ?) "
+            "ON CONFLICT(project_id, action_class) DO UPDATE SET level = excluded.level",
+            (project_id, action_class, level),
+        )
 
 
 def row_to_dict(row: sqlite3.Row) -> dict:
@@ -206,6 +282,103 @@ def worker_agents(conn: sqlite3.Connection, project_id: str) -> list[str]:
 def list_projects(conn: sqlite3.Connection) -> list[dict]:
     return [row_to_dict(r) for r in conn.execute(
         "SELECT id, name FROM projects ORDER BY rowid")]
+
+
+def project_agents(conn: sqlite3.Connection, project_id: str) -> list[dict]:
+    """Worker agents (with cost tier) for Director routing."""
+    return [row_to_dict(r) for r in conn.execute(
+        "SELECT * FROM agents WHERE project_id = ? AND is_human = 0 ORDER BY name",
+        (project_id,))]
+
+
+# --------------------------------------------------------------------------- #
+# Delegation policy (per-project scope)
+# --------------------------------------------------------------------------- #
+
+def list_policies(conn: sqlite3.Connection, project_id: str) -> list[dict]:
+    stored = {r["action_class"]: r["level"]
+              for r in conn.execute(
+                  "SELECT action_class, level FROM policies WHERE project_id = ?", (project_id,))}
+    out = []
+    for action_class, meta in ACTION_META.items():
+        out.append({
+            "action_class": action_class,
+            "label": meta["label"],
+            "reason": meta["reason"],
+            "level": stored.get(action_class, meta["level"]),
+        })
+    return out
+
+
+def policy_level(conn: sqlite3.Connection, project_id: str, action_class: str) -> str:
+    row = conn.execute(
+        "SELECT level FROM policies WHERE project_id = ? AND action_class = ?",
+        (project_id, action_class)).fetchone()
+    if row:
+        return row["level"]
+    return ACTION_META.get(action_class, {}).get("level", "approve")
+
+
+# --------------------------------------------------------------------------- #
+# Goals & tasks (Director output)
+# --------------------------------------------------------------------------- #
+
+def create_goal(conn: sqlite3.Connection, project_id: str, text: str) -> int:
+    cur = conn.execute(
+        "INSERT INTO goals(project_id, text, created_at) VALUES (?, ?, ?)",
+        (project_id, text, utc_now()))
+    conn.commit()
+    return int(cur.lastrowid)
+
+
+def add_task(conn, project_id, goal_id, title, assignee, action_class,
+             level, status, reason, commit=True) -> int:
+    cur = conn.execute(
+        """
+        INSERT INTO tasks(project_id, goal_id, title, assignee, action_class,
+                          level, status, reason, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (project_id, goal_id, title, assignee, action_class, level, status, reason, utc_now()))
+    if commit:
+        conn.commit()
+    return int(cur.lastrowid)
+
+
+def latest_goal(conn: sqlite3.Connection, project_id: str) -> dict | None:
+    row = conn.execute(
+        "SELECT * FROM goals WHERE project_id = ? ORDER BY id DESC LIMIT 1",
+        (project_id,)).fetchone()
+    return row_to_dict(row) if row else None
+
+
+def list_tasks(conn, project_id, goal_id=None) -> list[dict]:
+    query = "SELECT * FROM tasks WHERE project_id = ?"
+    params: list = [project_id]
+    if goal_id is not None:
+        query += " AND goal_id = ?"
+        params.append(goal_id)
+    query += " ORDER BY id"
+    return [row_to_dict(r) for r in conn.execute(query, params)]
+
+
+def decide_task(conn, task_id, status, decided_by="you") -> None:
+    if status not in {"approved", "rejected"}:
+        raise ValueError("status must be approved or rejected")
+    row = conn.execute(
+        "SELECT project_id, assignee, title FROM tasks WHERE id = ? AND status = 'awaiting'",
+        (task_id,)).fetchone()
+    cur = conn.execute(
+        "UPDATE tasks SET status = ?, decided_at = ? WHERE id = ? AND status = 'awaiting'",
+        (status, utc_now(), task_id))
+    if cur.rowcount == 0:
+        conn.commit()
+        raise ValueError(f"task {task_id} is not awaiting approval or does not exist")
+    # Approving a gated task lets the assignee start on it -> visible on its lane.
+    if row is not None and status == "approved":
+        record_event(conn, row["project_id"], row["assignee"], "received",
+                     row["title"], None, commit=False)
+    conn.commit()
 
 
 # --------------------------------------------------------------------------- #
@@ -271,6 +444,10 @@ def list_state(conn: sqlite3.Connection, project_id: str, agent: str | None = No
         FROM messages WHERE project_id = ?
         """, (project_id,)).fetchone())
 
+    goal = latest_goal(conn, project_id)
+    plan = list_tasks(conn, project_id, goal_id=goal["id"]) if goal else []
+    awaiting_tasks = [t for t in list_tasks(conn, project_id) if t["status"] == "awaiting"]
+
     return {
         "project_id": project_id,
         "agents": agents,
@@ -279,6 +456,10 @@ def list_state(conn: sqlite3.Connection, project_id: str, agent: str | None = No
         "rejected": rejected,
         "counts": {key: counts.get(key) or 0 for key in counts},
         "agent": agent,
+        "goal": goal,
+        "plan": plan,
+        "awaiting_tasks": awaiting_tasks,
+        "policies": list_policies(conn, project_id),
     }
 
 
@@ -448,7 +629,23 @@ class BoardHandler(BaseHTTPRequestHandler):
                     self.send_json({"id": message_id, "project_id": project})
                     return
 
+                if parsed.path == "/api/director/plan":
+                    from core import director
+                    payload = self.read_json()
+                    project = self._resolve_project(payload.get("project"))
+                    result = director.plan(conn, project, str(payload.get("goal", "")))
+                    self.send_json(result)
+                    return
+
                 parts = parsed.path.strip("/").split("/")
+                if len(parts) == 4 and parts[:2] == ["api", "tasks"]:
+                    task_id = int(parts[2])
+                    action = parts[3]
+                    if action in {"approve", "reject"}:
+                        decide_task(conn, task_id,
+                                    "approved" if action == "approve" else "rejected")
+                        self.send_json({"ok": True})
+                        return
                 if len(parts) == 4 and parts[:2] == ["api", "messages"]:
                     message_id = int(parts[2])
                     action = parts[3]

@@ -15,17 +15,20 @@
       "id": "think-act",
       "name": "Think & Act",
       "agents": [
-        { "name": "前端", "role": "把方向变成能看的界面", "color": "#2f6f9f" },
-        { "name": "后端", "role": "把功能跑通、管接口与数据", "color": "#2f8a86" }
+        { "name": "前端", "role": "把方向变成能看的界面", "color": "#2f6f9f", "cost": "cheap" },
+        { "name": "后端", "role": "把功能跑通、管接口与数据", "color": "#2f8a86", "cost": "expensive" }
       ]
     },
     {
       "id": "self",
       "name": "指挥看板自身",
       "agents": [
-        { "name": "设计", "role": "定界面与体验", "color": "#515f8a" },
-        { "name": "测试", "role": "跑客观测试、把关结果", "color": "#2f7d61" }
-      ]
+        { "name": "设计", "role": "定界面与体验", "color": "#515f8a", "cost": "cheap" },
+        { "name": "测试", "role": "跑客观测试、把关结果", "color": "#2f7d61", "cost": "cheap" }
+      ],
+      "policies": {
+        "implement": "approve"
+      }
     }
   ]
 }
