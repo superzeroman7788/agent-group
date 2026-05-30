@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "orchestrator",
+      "runtimeExecutable": "python3",
+      "runtimeArgs": ["cli.py", "serve"],
+      "port": 8766
+    }
+  ]
+}

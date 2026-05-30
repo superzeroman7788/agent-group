@@ -1,0 +1,368 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>指挥看板</title>
+<style>
+:root {
+  /* 冷色调 —— 冷灰底 + 钢蓝 / 青 / 靛,无暖色 */
+  --bg: #e8ecf1;
+  --ink: #1b2531;
+  --muted: #5f6b7a;
+  --line: rgba(27, 37, 49, .13);
+  --panel: #f6f9fc;
+  --panel-2: #d6dee8;
+  --header: #ccd6e1;
+  --accent: #2f5d8a;   /* 钢蓝:主色 / 标记 / 主按钮 */
+  --blue: #2f6f9f;
+  --teal: #2f8a86;
+  --green: #2f7d61;
+  --indigo: #515f8a;
+  --red: #97384a;      /* 冷调暗红 */
+  --light: #eef4fa;    /* 深色上的浅字 */
+  --mono: "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+  --sans: "PingFang SC", "Microsoft YaHei", Avenir Next, ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  min-height: 100vh;
+  color: var(--ink);
+  font-family: var(--sans);
+  background:
+    linear-gradient(90deg, rgba(27,37,49,.04) 1px, transparent 1px) 0 0 / 28px 28px,
+    linear-gradient(rgba(27,37,49,.03) 1px, transparent 1px) 0 0 / 28px 28px,
+    var(--bg);
+}
+button, input, textarea, select { font: inherit; }
+button { cursor: pointer; }
+.shell { width: min(1480px, calc(100vw - 32px)); margin: 22px auto; }
+.top {
+  display: grid; grid-template-columns: 1fr auto; gap: 24px; align-items: end;
+  border-bottom: 2px solid var(--ink); padding: 4px 0 18px;
+}
+.brand { display: flex; gap: 18px; align-items: end; }
+.mark {
+  width: 58px; height: 58px; border: 2px solid var(--ink); display: grid;
+  place-items: center; background: var(--accent); color: var(--light);
+  font: 700 22px/1 var(--sans); letter-spacing: 1px;
+}
+h1 { margin: 0; font-size: clamp(32px, 5vw, 60px); line-height: .92; max-width: 860px; }
+.tagline { color: var(--muted); margin-top: 10px; font-size: 15px; }
+.clock { font-family: var(--mono); font-size: 13px; color: var(--muted); text-align: right; }
+.stats { display: grid; grid-template-columns: repeat(4, minmax(110px, 1fr)); gap: 10px; margin: 18px 0; }
+.stat { border: 1px solid var(--line); background: rgba(246,249,252,.75); padding: 12px; }
+.stat b { display: block; font: 700 25px/1 var(--mono); }
+.stat span { display: block; margin-top: 5px; color: var(--muted); font-size: 12px; }
+
+.section-label {
+  font: 700 13px/1 var(--sans); letter-spacing: .04em;
+  color: var(--muted); margin: 26px 0 12px;
+}
+
+/* 泳道 */
+.lanes { display: grid; gap: 12px; }
+.lane {
+  display: grid; grid-template-columns: 200px 1fr; border: 1px solid var(--line);
+  background: rgba(246,249,252,.85);
+}
+.lane-head {
+  padding: 14px; border-right: 1px solid var(--line); background: rgba(214,222,232,.6);
+  display: flex; flex-direction: column; gap: 6px;
+}
+.lane-name { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 16px; }
+.lane-role { color: var(--muted); font-size: 12px; line-height: 1.35; }
+.lane-body { padding: 14px; display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+.slot label {
+  display: block; font: 700 11px/1 var(--sans); color: var(--muted); margin-bottom: 6px;
+}
+.slot .val { font-size: 14px; line-height: 1.45; white-space: pre-wrap; }
+.slot .val.empty { color: var(--muted); font-style: italic; }
+.slot .when { color: var(--muted); font: 11px/1 var(--mono); margin-top: 5px; }
+.lane.is-blocked { border-color: rgba(151,56,74,.5); background: #f3e7ea; }
+.blocked-badge {
+  display: inline-block; margin-top: 4px; background: var(--red); color: var(--light);
+  font: 700 11px/1 var(--sans); padding: 5px 7px;
+}
+.evt {
+  display: inline-block; font: 700 12px/1 var(--sans); padding: 5px 9px;
+  border: 1px solid rgba(0,0,0,.14); color: var(--light);
+}
+.evt-awaiting { background: var(--indigo); }
+.evt-sent     { background: var(--blue); }
+.evt-received { background: var(--teal); }
+.evt-done     { background: var(--green); }
+.evt-blocked  { background: var(--red); }
+.agent-dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; border: 1px solid rgba(0,0,0,.18); }
+
+/* 下方两栏 */
+.grid { display: grid; grid-template-columns: minmax(340px, 1fr) minmax(340px, 1fr) minmax(300px, 360px); gap: 14px; align-items: start; }
+.column { min-height: 360px; border: 1px solid var(--line); background: rgba(246,249,252,.8); }
+.column header {
+  display: flex; align-items: center; justify-content: space-between; padding: 12px 14px;
+  border-bottom: 1px solid var(--line); background: rgba(204,214,225,.7);
+}
+.column h2 { margin: 0; font-size: 15px; letter-spacing: .02em; }
+.stack { padding: 12px; display: grid; gap: 10px; }
+.card { border: 1px solid var(--line); background: var(--panel); padding: 12px; box-shadow: 3px 3px 0 rgba(27,37,49,.07); }
+.card.pending { border-color: rgba(47,93,138,.4); background: #eef3f8; }
+.meta { display: flex; flex-wrap: wrap; gap: 7px; align-items: center; margin-bottom: 9px; color: var(--muted); font: 12px/1.2 var(--mono); }
+.route { color: var(--ink); font-weight: 700; }
+.kind { color: var(--light); background: var(--muted); padding: 3px 6px; font-family: var(--sans); }
+.kind.action { background: var(--accent); }
+.kind.urgent { background: var(--red); }
+.kind.question { background: var(--blue); }
+.subject { font-weight: 700; margin-bottom: 7px; }
+.body { white-space: pre-wrap; line-height: 1.48; font-size: 14px; }
+.context { margin-top: 9px; padding-top: 9px; border-top: 1px dashed var(--line); color: var(--muted); white-space: pre-wrap; font-size: 13px; }
+.actions { display: flex; gap: 8px; margin-top: 12px; }
+.btn { border: 1px solid var(--ink); background: var(--panel); color: var(--ink); min-height: 36px; padding: 8px 11px; font-weight: 700; }
+.btn:hover { transform: translateY(-1px); }
+.btn.primary { background: var(--ink); color: var(--light); }
+.btn.good { background: var(--green); color: var(--light); }
+.btn.bad { background: var(--red); color: var(--light); }
+.composer { padding: 12px; display: grid; gap: 10px; }
+.field { display: grid; gap: 6px; }
+label.fl { font: 700 11px/1 var(--sans); color: var(--muted); }
+input, textarea, select { border: 1px solid var(--line); background: #fbfdff; color: var(--ink); padding: 10px; outline: none; width: 100%; }
+textarea { min-height: 96px; resize: vertical; }
+.empty { padding: 28px 14px; color: var(--muted); text-align: center; border: 1px dashed var(--line); }
+.toast { position: fixed; right: 18px; bottom: 18px; background: var(--ink); color: var(--light); padding: 11px 13px; max-width: 360px; display: none; box-shadow: 4px 4px 0 rgba(27,37,49,.22); }
+.toast.show { display: block; }
+@media (max-width: 1080px) {
+  .grid { grid-template-columns: 1fr; }
+  .lane { grid-template-columns: 1fr; }
+  .lane-head { border-right: none; border-bottom: 1px solid var(--line); }
+  .top { grid-template-columns: 1fr; } .clock { text-align: left; }
+}
+@media (max-width: 640px) {
+  .lane-body { grid-template-columns: 1fr; }
+  .stats { grid-template-columns: repeat(2, 1fr); }
+  h1 { font-size: 34px; }
+}
+</style>
+</head>
+<body>
+<main class="shell">
+  <section class="top">
+    <div class="brand">
+      <div class="mark" id="mark">看板</div>
+      <div>
+        <h1 id="roomName">指挥看板</h1>
+        <div class="tagline" id="tagline"></div>
+      </div>
+    </div>
+    <div class="clock">
+      <div id="now"></div>
+      <div>本地运行 · 人工把关</div>
+    </div>
+  </section>
+
+  <section class="stats">
+    <div class="stat"><b id="countPending">0</b><span>等你确认</span></div>
+    <div class="stat"><b id="countApproved">0</b><span>已送达</span></div>
+    <div class="stat"><b id="countRejected">0</b><span>已拦下</span></div>
+    <div class="stat"><b id="countAgents">0</b><span>在场成员</span></div>
+  </section>
+
+  <div class="section-label">成员泳道 · 每个成员现在在做什么</div>
+  <section class="lanes" id="lanes"></section>
+
+  <div class="section-label">你的闸门 · 等你确认 / 已送达 / 你来发话</div>
+  <section class="grid">
+    <section class="column">
+      <header><h2>等你确认</h2></header>
+      <div id="pending" class="stack"></div>
+    </section>
+
+    <section class="column">
+      <header><h2>已送达</h2></header>
+      <div id="approved" class="stack"></div>
+    </section>
+
+    <section class="column">
+      <header><h2>你来发话</h2></header>
+      <form id="composer" class="composer">
+        <div class="field"><label class="fl">发给谁</label><select name="target" id="target"></select></div>
+        <div class="field"><label class="fl">类型</label>
+          <select name="kind">
+            <option value="note">普通</option>
+            <option value="question">提问</option>
+            <option value="action">指令</option>
+            <option value="urgent">紧急</option>
+          </select>
+        </div>
+        <div class="field"><label class="fl">标题</label><input name="subject" placeholder="例如:请 agent-b 看看新的接口提案"></div>
+        <div class="field"><label class="fl">内容</label><textarea name="body" required placeholder="你在这里发出的内容会直接送达,不经过等待。"></textarea></div>
+        <button class="btn primary" type="submit">发出(直接送达)</button>
+      </form>
+    </section>
+  </section>
+</main>
+<div class="toast" id="toast"></div>
+<script>
+const $ = (id) => document.getElementById(id);
+let state = { agents: [], pending: [], approved: [], rejected: [], counts: {} };
+let humanName = "you";
+
+// 消息类型的中文标签(内部值保持英文,显示用中文)
+const KIND_LABELS = { note: "普通", question: "提问", action: "指令", urgent: "紧急" };
+// 五种有意义的事件
+const EVENT_META = {
+  awaiting: { label: "等你确认", cls: "evt-awaiting" },
+  sent:     { label: "已发出",  cls: "evt-sent" },
+  received: { label: "收到并开始", cls: "evt-received" },
+  done:     { label: "完成",    cls: "evt-done" },
+  blocked:  { label: "卡住了",  cls: "evt-blocked" },
+};
+
+function agentColor(name) {
+  const agent = state.agents.find((item) => item.name === name);
+  return agent ? agent.color : "#6d7480";
+}
+function escapeHtml(value) {
+  return String(value == null ? "" : value).replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#039;"
+  }[c]));
+}
+function relativeTime(value) {
+  if (!value) return "";
+  const date = new Date(value);
+  const diff = Math.round((Date.now() - date.getTime()) / 1000);
+  if (diff < 60) return `${diff} 秒前`;
+  if (diff < 3600) return `${Math.round(diff / 60)} 分钟前`;
+  if (diff < 86400) return `${Math.round(diff / 3600)} 小时前`;
+  return date.toLocaleDateString();
+}
+function toast(message) {
+  $("toast").textContent = message;
+  $("toast").classList.add("show");
+  setTimeout(() => $("toast").classList.remove("show"), 2400);
+}
+async function api(path, options = {}) {
+  const response = await fetch(path, { headers: { "content-type": "application/json" }, ...options });
+  if (!response.ok) { throw new Error((await response.text()) || response.statusText); }
+  return response.json();
+}
+
+function laneCard(agent) {
+  const task = (agent.current_task || "").trim();
+  const ev = agent.last_event;
+  const isBlocked = ev && ev.type === "blocked";
+  const meta = ev ? (EVENT_META[ev.type] || { label: ev.type, cls: "" }) : null;
+  const eventHtml = ev
+    ? `<div><span class="evt ${meta.cls}">${meta.label}</span></div>
+       ${ev.summary ? `<div class="val" style="margin-top:6px">${escapeHtml(ev.summary)}</div>` : ""}
+       <div class="when">${relativeTime(ev.created_at)}</div>`
+    : `<div class="val empty">暂无动静</div>`;
+  return `
+    <article class="lane ${isBlocked ? "is-blocked" : ""}">
+      <div class="lane-head">
+        <div class="lane-name"><span class="agent-dot" style="background:${escapeHtml(agent.color)}"></span>${escapeHtml(agent.name)}</div>
+        <div class="lane-role">${escapeHtml(agent.role || "未填写角色")}</div>
+        ${isBlocked ? `<span class="blocked-badge">卡住了</span>` : ""}
+      </div>
+      <div class="lane-body">
+        <div class="slot">
+          <label>正在做</label>
+          <div class="val ${task ? "" : "empty"}">${task ? escapeHtml(task) : "未上报"}</div>
+          ${agent.status_updated_at ? `<div class="when">更新于 ${relativeTime(agent.status_updated_at)}</div>` : ""}
+        </div>
+        <div class="slot">
+          <label>最近一件要紧事</label>
+          ${eventHtml}
+        </div>
+      </div>
+    </article>`;
+}
+
+function messageCard(message, pending) {
+  const kindLabel = KIND_LABELS[message.kind] || message.kind;
+  return `
+    <article class="card ${pending ? "pending" : ""}">
+      <div class="meta">
+        <span class="agent-dot" style="background:${agentColor(message.sender)}"></span>
+        <span class="route">${escapeHtml(message.sender)} → ${escapeHtml(message.target === "all" ? "所有人" : message.target)}</span>
+        <span class="kind ${escapeHtml(message.kind)}">${escapeHtml(kindLabel)}</span>
+        <span>${relativeTime(message.created_at)}</span>
+      </div>
+      ${message.subject ? `<div class="subject">${escapeHtml(message.subject)}</div>` : ""}
+      <div class="body">${escapeHtml(message.body)}</div>
+      ${message.context ? `<div class="context">${escapeHtml(message.context)}</div>` : ""}
+      ${pending ? `
+        <div class="actions">
+          <button class="btn good" onclick="decide(${message.id}, 'approve')">批准送达</button>
+          <button class="btn bad" onclick="decide(${message.id}, 'reject')">拒绝</button>
+        </div>` : ""}
+    </article>`;
+}
+
+function render() {
+  $("countPending").textContent = state.counts.pending || 0;
+  $("countApproved").textContent = state.counts.approved || 0;
+  $("countRejected").textContent = state.counts.rejected || 0;
+  const workers = state.agents.filter((a) => !a.is_human);
+  $("countAgents").textContent = workers.length;
+
+  $("lanes").innerHTML = workers.length
+    ? workers.map(laneCard).join("")
+    : `<div class="empty">还没有任何成员。</div>`;
+
+  $("pending").innerHTML = state.pending.length
+    ? state.pending.map((m) => messageCard(m, true)).join("")
+    : `<div class="empty">现在没有需要你确认的消息。</div>`;
+
+  $("approved").innerHTML = state.approved.length
+    ? state.approved.map((m) => messageCard(m, false)).join("")
+    : `<div class="empty">批准后的消息会出现在这里,并送达给对方。</div>`;
+
+  const options = [`<option value="all">所有人</option>`].concat(
+    workers.map((a) => `<option value="${escapeHtml(a.name)}">${escapeHtml(a.name)}</option>`)
+  );
+  $("target").innerHTML = options.join("");
+}
+
+async function refresh() {
+  state = await api("/api/state");
+  const human = state.agents.find((a) => a.is_human);
+  if (human) humanName = human.name;
+  render();
+}
+
+async function decide(id, action) {
+  await api(`/api/messages/${id}/${action}`, { method: "POST", body: "{}" });
+  toast(action === "approve" ? `已批准 #${id}` : `已拒绝 #${id}`);
+  await refresh();
+}
+
+$("composer").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const form = new FormData(event.currentTarget);
+  const payload = Object.fromEntries(form.entries());
+  payload.sender = humanName;
+  payload.status = "approved";
+  await api("/api/messages", { method: "POST", body: JSON.stringify(payload) });
+  event.currentTarget.reset();
+  toast("已发出");
+  await refresh();
+});
+
+async function loadConfig() {
+  try {
+    const cfg = await api("/api/config");
+    const room = cfg.room || {};
+    if (room.name) { $("roomName").textContent = room.name; document.title = room.name;
+      $("mark").textContent = room.name.slice(0, 2); }
+    if (room.tagline) $("tagline").textContent = room.tagline;
+  } catch (e) { /* 保持默认 */ }
+}
+
+setInterval(() => { $("now").textContent = new Date().toLocaleString(); }, 1000);
+$("now").textContent = new Date().toLocaleString();
+loadConfig();
+refresh();
+setInterval(refresh, 3500);
+</script>
+</body>
+</html>
