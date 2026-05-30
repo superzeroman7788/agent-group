@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
 """
-Orchestrator CLI — the agent-facing + operator-facing entry point.
+指挥看板 CLI — the agent-facing + operator-facing entry point (project-aware).
 
   python3 cli.py serve
-  python3 cli.py send --from agent-a --to agent-b --kind question --body "..."
-  python3 cli.py status agent-a --task "实现 X" --blocked ""
+  python3 cli.py projects
+  python3 cli.py --project think-act send --from 前端 --to 后端 --kind question --body "..."
+  python3 cli.py --project think-act status 前端 --task "做界面"
+  python3 cli.py --project think-act event 前端 done --summary "做完了,自测通过"
   python3 cli.py approve 1
   python3 cli.py reject 1
-  python3 cli.py inbox --agent agent-b
-  python3 cli.py pending
-  python3 cli.py register agent-c --role "..." --color "#4f6f68"
+  python3 cli.py --project think-act inbox --agent 后端
+  python3 cli.py --project think-act pending
 
-Agents (names/roles/colors) are defined in config/room.json — this CLI and the
-board are decoupled from any specific project.
+Projects / agents (names/roles/colors) are defined in config/room.json.
+If --project is omitted, the first project in the config is used.
 """
 
 from __future__ import annotations
@@ -34,65 +35,84 @@ def _conn(args: argparse.Namespace):
     return conn, config
 
 
+def _resolve_project(config: dict, given: str | None) -> str:
+    ids = room.project_ids(config)
+    if given is None:
+        return room.default_project_id(config)
+    if given not in ids:
+        raise SystemExit(f"未知项目 '{given}'。可用项目:{', '.join(ids)}")
+    return given
+
+
 def cmd_serve(args: argparse.Namespace) -> None:
     config = room.load_config(Path(args.config))
     room.serve(Path(args.db), config)
 
 
+def cmd_projects(args: argparse.Namespace) -> None:
+    conn, _ = _conn(args)
+    for project in room.list_projects(conn):
+        print(f"{project['id']}\t{project['name']}")
+
+
 def cmd_send(args: argparse.Namespace) -> None:
     body = sys.stdin.read() if args.body == "-" else args.body
-    conn, _ = _conn(args)
+    conn, config = _conn(args)
+    project = _resolve_project(config, args.project)
     message_id = room.add_message(
-        conn, sender=args.sender, target=args.target, kind=args.kind,
+        conn, project, sender=args.sender, target=args.target, kind=args.kind,
         subject=args.subject, body=body, context=args.context, status="pending",
     )
-    print(f"Queued message #{message_id} for human approval")
+    print(f"[{project}] 已排入待批 #{message_id}")
 
 
 def cmd_status(args: argparse.Namespace) -> None:
-    conn, _ = _conn(args)
-    room.update_status(conn, args.name, current_task=args.task)
-    print(f"Updated current task for {args.name}")
+    conn, config = _conn(args)
+    project = _resolve_project(config, args.project)
+    room.update_status(conn, project, args.name, current_task=args.task)
+    print(f"[{project}] 已更新 {args.name} 的当前任务")
 
 
 def cmd_event(args: argparse.Namespace) -> None:
-    conn, _ = _conn(args)
-    room.record_event(conn, args.name, args.type, summary=args.summary)
-    print(f"Recorded '{args.type}' event for {args.name}")
+    conn, config = _conn(args)
+    project = _resolve_project(config, args.project)
+    room.record_event(conn, project, args.name, args.type, summary=args.summary)
+    print(f"[{project}] 已为 {args.name} 记录事件 '{args.type}'")
 
 
 def cmd_decide(args: argparse.Namespace) -> None:
     conn, _ = _conn(args)
     room.decide_message(conn, args.id, args.status, decision_note=args.note)
-    print(f"{args.status.title()} message #{args.id}")
+    label = "批准" if args.status == "approved" else "拒绝"
+    print(f"已{label}消息 #{args.id}")
 
 
 def cmd_inbox(args: argparse.Namespace) -> None:
-    conn, _ = _conn(args)
-    state = room.list_state(conn, agent=args.agent)
+    conn, config = _conn(args)
+    project = _resolve_project(config, args.project)
+    state = room.list_state(conn, project, agent=args.agent)
     print(json.dumps(state["approved"], ensure_ascii=False, indent=2))
 
 
 def cmd_pending(args: argparse.Namespace) -> None:
-    conn, _ = _conn(args)
-    state = room.list_state(conn)
+    conn, config = _conn(args)
+    project = _resolve_project(config, args.project)
+    state = room.list_state(conn, project)
     print(json.dumps(state["pending"], ensure_ascii=False, indent=2))
 
 
-def cmd_register(args: argparse.Namespace) -> None:
-    conn, _ = _conn(args)
-    room.register_agent(conn, args.name, args.role, args.color)
-    print(f"Registered {args.name}")
-
-
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Orchestrator: human-approved multi-agent relay + board")
+    parser = argparse.ArgumentParser(description="指挥看板:人工把关的多智能体中转 + 看板(项目感知)")
     parser.add_argument("--db", default=str(room.DEFAULT_DB), help="SQLite database path")
     parser.add_argument("--config", default=str(room.CONFIG_PATH), help="room config path")
+    parser.add_argument("--project", default=None, help="项目 id(省略则用配置里的第一个项目)")
     sub = parser.add_subparsers(required=True)
 
     serve = sub.add_parser("serve", help="Run the board (web console)")
     serve.set_defaults(func=cmd_serve)
+
+    projects = sub.add_parser("projects", help="List configured projects")
+    projects.set_defaults(func=cmd_projects)
 
     send = sub.add_parser("send", help="Queue a message for human approval")
     send.add_argument("--from", dest="sender", required=True)
@@ -134,12 +154,6 @@ def build_parser() -> argparse.ArgumentParser:
     reject.add_argument("id", type=int)
     reject.add_argument("--note", default="")
     reject.set_defaults(func=cmd_decide, status="rejected")
-
-    register = sub.add_parser("register", help="Register or update an agent at runtime")
-    register.add_argument("name")
-    register.add_argument("--role", default="")
-    register.add_argument("--color", default="#6d7167")
-    register.set_defaults(func=cmd_register)
 
     return parser
 
