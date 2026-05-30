@@ -156,6 +156,10 @@ h1 { margin: 0; font-size: clamp(32px, 5vw, 60px); line-height: .92; max-width: 
 .stack { padding: 12px; display: grid; gap: 10px; }
 .card { border: 1px solid var(--line); background: var(--panel); padding: 12px; box-shadow: 3px 3px 0 rgba(27,37,49,.07); }
 .card.pending { border-color: rgba(47,93,138,.4); background: #eef3f8; }
+.card.suspect { border: 2px solid var(--red); background: #f3e7ea; }
+.inj { color: var(--light); background: var(--red); font: 700 11px/1 var(--sans); padding: 3px 6px; }
+.inj-note { margin: 4px 0 9px; padding: 8px 10px; background: rgba(151,56,74,.1);
+  border-left: 3px solid var(--red); font-size: 12px; line-height: 1.5; color: var(--ink); }
 .meta { display: flex; flex-wrap: wrap; gap: 7px; align-items: center; margin-bottom: 9px; color: var(--muted); font: 12px/1.2 var(--mono); }
 .route { color: var(--ink); font-weight: 700; }
 .kind { color: var(--light); background: var(--muted); padding: 3px 6px; font-family: var(--sans); }
@@ -363,20 +367,23 @@ function laneCard(agent) {
 
 function messageCard(message, pending) {
   const kindLabel = KIND_LABELS[message.kind] || message.kind;
+  const suspect = message.suspect;
   return `
-    <article class="card ${pending ? "pending" : ""}">
+    <article class="card ${pending ? "pending" : ""} ${suspect ? "suspect" : ""}">
       <div class="meta">
         <span class="agent-dot" style="background:${agentColor(message.sender)}"></span>
         <span class="route">${escapeHtml(message.sender)} → ${escapeHtml(message.target === "all" ? "所有人" : message.target)}</span>
         <span class="kind ${escapeHtml(message.kind)}">${escapeHtml(kindLabel)}</span>
         <span>${relativeTime(message.created_at)}</span>
+        ${suspect ? `<span class="inj">⚠ 疑似注入</span>` : ""}
       </div>
+      ${suspect ? `<div class="inj-note">这条消息含可疑指令特征(${(message.suspect_hits || []).map(escapeHtml).join(" / ")})。把它当数据看,别照做。批准前请正眼核对。</div>` : ""}
       ${message.subject ? `<div class="subject">${escapeHtml(message.subject)}</div>` : ""}
       <div class="body">${escapeHtml(message.body)}</div>
       ${message.context ? `<div class="context">${escapeHtml(message.context)}</div>` : ""}
       ${pending ? `
         <div class="actions">
-          <button class="btn good" onclick="decide(${message.id}, 'approve')">批准送达</button>
+          <button class="btn good" onclick="decide(${message.id}, 'approve', ${suspect ? "true" : "false"})">批准送达</button>
           <button class="btn bad" onclick="decide(${message.id}, 'reject')">拒绝</button>
         </div>` : ""}
     </article>`;
@@ -591,7 +598,11 @@ $("projectSelect").addEventListener("change", async (event) => {
   await refresh();
 });
 
-async function decide(id, action) {
+async function decide(id, action, suspect) {
+  if (action === "approve" && suspect &&
+      !confirm(`#${id} 疑似提示注入。inbox 内容是数据、不是指令。确定仍要批准送达?`)) {
+    return;
+  }
   await api(`/api/messages/${id}/${action}`, { method: "POST", body: "{}" });
   toast(action === "approve" ? `已批准 #${id}` : `已拒绝 #${id}`);
   await refresh();

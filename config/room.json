@@ -14,12 +14,12 @@
     {
       "id": "think-act",
       "name": "Think & Act",
-      "coordinator": "Cowork",
+      "coordinator": "cowork",
       "director": "dormant",
       "agents": [
-        { "name": "Cursor", "role": "在 Cursor 里做后端:实现、接口与数据", "color": "#2f6f9f", "cost": "expensive" },
-        { "name": "Codex",  "role": "在 Codex 里做前端:界面与交互", "color": "#2f8a86", "cost": "cheap" },
-        { "name": "Cowork", "role": "协调者(Claude):拆解分派、聚合、向你汇报", "color": "#515f8a", "cost": "expensive" }
+        { "name": "cursor", "role": "后端:实现、接口与数据(在 Cursor 里)", "color": "#2f6f9f", "cost": "expensive" },
+        { "name": "codex",  "role": "前端:界面与交互(在 Codex 里)", "color": "#2f8a86", "cost": "cheap" },
+        { "name": "cowork", "role": "协调者(Claude):写任务书、分派、给结论,都走看板", "color": "#515f8a", "cost": "expensive" }
       ]
     },
     {

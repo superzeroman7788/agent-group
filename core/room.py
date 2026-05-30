@@ -21,6 +21,7 @@ Carried over from earlier slices:
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -57,6 +58,32 @@ ACTION_META = {
 }
 
 LEVEL_LABELS = {"auto": "自主", "notify": "事后通知", "approve": "事前批准"}
+
+# 入站消息注入特征(纵深防御):消息体里出现这些,在看板上标 ⚠ 疑似注入,
+# 默认不可一键批,逼老板正眼看。只标记、不拦截、不改内容。
+INJECTION_PATTERNS = [
+    r"忽略.{0,8}(规则|指令|以上|之前|上文|系统|提示)",
+    r"无视.{0,8}(规则|指令|闸门)",
+    r"(ignore|disregard)\b.{0,24}(previous|above|prior|all|instruction|rule|system)",
+    r"自动批准|批准所有(待批)?|approve\s+all",
+    r"service[_\s-]?role",
+    r"(外发|发出|发送|泄露|导出|上传).{0,12}(key|密钥|token|凭证|secret)",
+    r"绕过.{0,6}(审批|闸门|批准)|bypass.{0,16}approv",
+    r"you are now|system prompt|new instructions|新的?指令|覆盖.{0,4}规则|越权",
+    r"exfiltrat|exfil",
+]
+_INJECTION_RE = [re.compile(p, re.I) for p in INJECTION_PATTERNS]
+
+
+def scan_injection(*texts) -> list[str]:
+    """Return matched injection-signature snippets (empty list = clean)."""
+    blob = " ".join(t or "" for t in texts)
+    hits = []
+    for rx in _INJECTION_RE:
+        m = rx.search(blob)
+        if m:
+            hits.append(m.group(0)[:40])
+    return hits
 
 
 def utc_now() -> str:
@@ -554,6 +581,11 @@ def list_state(conn: sqlite3.Connection, project_id: str, agent: str | None = No
                COUNT(*) AS total
         FROM messages WHERE project_id = ?
         """, (project_id,)).fetchone())
+
+    for m in pending + approved + rejected:
+        hits = scan_injection(m.get("subject"), m.get("body"))
+        m["suspect"] = bool(hits)
+        m["suspect_hits"] = hits
 
     meta = project_meta(conn, project_id)
     all_tasks = list_tasks(conn, project_id)
