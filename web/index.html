@@ -156,6 +156,11 @@ h1 { margin: 0; font-size: clamp(32px, 5vw, 60px); line-height: .92; max-width: 
 .stack { padding: 12px; display: grid; gap: 10px; }
 .card { border: 1px solid var(--line); background: var(--panel); padding: 12px; box-shadow: 3px 3px 0 rgba(27,37,49,.07); }
 .card.pending { border-color: rgba(47,93,138,.4); background: #eef3f8; }
+.imgs { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.imgs a { display: block; line-height: 0; }
+.thumb { max-height: 150px; max-width: 240px; border: 1px solid var(--line);
+  background: #fff; object-fit: contain; }
+.thumb:hover { outline: 2px solid var(--blue); }
 .meta { display: flex; flex-wrap: wrap; gap: 7px; align-items: center; margin-bottom: 9px; color: var(--muted); font: 12px/1.2 var(--mono); }
 .route { color: var(--ink); font-weight: 700; }
 .kind { color: var(--light); background: var(--muted); padding: 3px 6px; font-family: var(--sans); }
@@ -310,6 +315,14 @@ function escapeHtml(value) {
     "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#039;"
   }[c]));
 }
+function imagesHtml(images) {
+  if (!images || !images.length) return "";
+  return `<div class="imgs">${images.map((f) => {
+    const u = "/artifacts/" + encodeURIComponent(f);
+    return `<a href="${u}" target="_blank" rel="noopener"><img class="thumb" src="${u}" loading="lazy" alt="附图"></a>`;
+  }).join("")}</div>`;
+}
+
 function relativeTime(value) {
   if (!value) return "";
   const date = new Date(value);
@@ -373,6 +386,7 @@ function messageCard(message, pending) {
       </div>
       ${message.subject ? `<div class="subject">${escapeHtml(message.subject)}</div>` : ""}
       <div class="body">${escapeHtml(message.body)}</div>
+      ${imagesHtml(message.images)}
       ${message.context ? `<div class="context">${escapeHtml(message.context)}</div>` : ""}
       ${pending ? `
         <div class="actions">
@@ -407,6 +421,7 @@ function resultCard(r) {
         ${r.verifier ? `<span>审核:${escapeHtml(r.verifier)}</span>` : ""}
       </div>
       ${r.preview ? `<div class="r-preview">产出预览:${previewHtml(r.preview)}</div>` : ""}
+      ${imagesHtml(r.images)}
       ${r.diff ? `<details class="r-diff" data-task="${r.task_id}" ${openDiffs.has(r.task_id) ? "open" : ""}><summary>看代码 diff(技术视图,默认隐藏)</summary><pre>${escapeHtml(r.diff)}</pre></details>` : ""}
     </article>`;
 }

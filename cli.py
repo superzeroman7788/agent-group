@@ -60,11 +60,14 @@ def cmd_send(args: argparse.Namespace) -> None:
     body = sys.stdin.read() if args.body == "-" else args.body
     conn, config = _conn(args)
     project = _resolve_project(config, args.project)
+    images = [room.save_artifact_path(args.db, p) for p in (args.image or [])]
     message_id = room.add_message(
         conn, project, sender=args.sender, target=args.target, kind=args.kind,
         subject=args.subject, body=body, context=args.context, status="pending",
+        images=images,
     )
-    print(f"[{project}] 已排入待批 #{message_id}")
+    extra = f"(附 {len(images)} 张图)" if images else ""
+    print(f"[{project}] 已排入待批 #{message_id} {extra}")
 
 
 def cmd_status(args: argparse.Namespace) -> None:
@@ -126,11 +129,13 @@ def cmd_policy_list(args: argparse.Namespace) -> None:
 def cmd_result(args: argparse.Namespace) -> None:
     body_diff = sys.stdin.read() if args.diff == "-" else args.diff
     conn, _ = _conn(args)
+    images = [room.save_artifact_path(args.db, p) for p in (args.image or [])]
     result_id = room.add_result(
         conn, args.id, verdict=args.verdict, test_status=args.test_status,
         test_detail=args.test_detail, preview=args.preview, diff=body_diff,
-        verifier=args.verifier)
-    print(f"已提交任务 #{args.id} 的结果验证卡(#{result_id}),任务标记完成")
+        verifier=args.verifier, images=images)
+    extra = f"(附 {len(images)} 张图)" if images else ""
+    print(f"已提交任务 #{args.id} 的结果验证卡(#{result_id}){extra},任务标记完成")
 
 
 def cmd_task(args: argparse.Namespace) -> None:
@@ -170,6 +175,7 @@ def build_parser() -> argparse.ArgumentParser:
     send.add_argument("--subject", default="")
     send.add_argument("--context", default="")
     send.add_argument("--body", required=True, help="Use '-' to read from stdin")
+    send.add_argument("--image", action="append", default=[], help="附图路径,可多次(截图等)")
     send.set_defaults(func=cmd_send)
 
     status = sub.add_parser("status", help="Report an agent's current task (self-reported)")
@@ -222,6 +228,7 @@ def build_parser() -> argparse.ArgumentParser:
     result.add_argument("--preview", default="", help="产出预览(链接或一句话)")
     result.add_argument("--diff", default="", help="原始 diff(默认折叠,'-' 读 stdin)")
     result.add_argument("--by", dest="verifier", default="", help="审核人/完成人")
+    result.add_argument("--image", action="append", default=[], help="附图路径,可多次(截图/demo)")
     result.set_defaults(func=cmd_result)
 
     approve = sub.add_parser("approve", help="Approve a pending message")

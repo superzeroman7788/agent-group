@@ -20,12 +20,59 @@ Carried over from earlier slices:
 
 from __future__ import annotations
 
+import base64
 import json
 import sqlite3
+import uuid
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
+
+
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"}
+IMAGE_MIME = {
+    ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+    ".gif": "image/gif", ".webp": "image/webp", ".svg": "image/svg+xml",
+}
+
+
+def artifacts_dir(db_path) -> Path:
+    d = Path(db_path).parent / "artifacts"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _safe_ext(name: str) -> str:
+    ext = Path(name).suffix.lower()
+    return ext if ext in IMAGE_EXTS else ".png"
+
+
+def save_artifact_bytes(db_path, data: bytes, name: str = "img.png") -> str:
+    """Store image bytes under <db>/artifacts and return the stored filename."""
+    fn = f"{uuid.uuid4().hex[:12]}{_safe_ext(name)}"
+    (artifacts_dir(db_path) / fn).write_bytes(data)
+    return fn
+
+
+def save_artifact_path(db_path, path: str) -> str:
+    p = Path(path).expanduser()
+    return save_artifact_bytes(db_path, p.read_bytes(), p.name)
+
+
+def save_uploaded(db_path, items) -> list[str]:
+    """items: [{name, data}] where data is base64 (optionally a data: URL)."""
+    out = []
+    for it in items or []:
+        data = (it or {}).get("data", "")
+        if isinstance(data, str) and data.strip().startswith("data:") and "," in data:
+            data = data.split(",", 1)[1]
+        try:
+            raw = base64.b64decode(data)
+        except (ValueError, TypeError):
+            continue
+        out.append(save_artifact_bytes(db_path, raw, (it or {}).get("name", "img.png")))
+    return out
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -156,7 +203,8 @@ def init_db(conn: sqlite3.Connection, config: dict | None = None) -> None:
             created_at TEXT NOT NULL,
             decided_at TEXT,
             decided_by TEXT,
-            decision_note TEXT NOT NULL DEFAULT ''
+            decision_note TEXT NOT NULL DEFAULT '',
+            images TEXT NOT NULL DEFAULT '[]'
         );
 
         -- Append-only activity timeline. Each agent's latest row drives its swimlane.
@@ -212,6 +260,7 @@ def init_db(conn: sqlite3.Connection, config: dict | None = None) -> None:
             preview TEXT NOT NULL DEFAULT '',
             diff TEXT NOT NULL DEFAULT '',
             verifier TEXT NOT NULL DEFAULT '',
+            images TEXT NOT NULL DEFAULT '[]',
             created_at TEXT NOT NULL
         );
 
@@ -228,9 +277,18 @@ def init_db(conn: sqlite3.Connection, config: dict | None = None) -> None:
         ON results(project_id, id DESC);
         """
     )
+    _ensure_column(conn, "messages", "images", "TEXT NOT NULL DEFAULT '[]'")
+    _ensure_column(conn, "results", "images", "TEXT NOT NULL DEFAULT '[]'")
     if config is not None:
         sync_config(conn, config)
     conn.commit()
+
+
+def _ensure_column(conn, table, col, decl) -> None:
+    """Add a column to an existing table if missing (migration for live DBs)."""
+    cols = [r["name"] for r in conn.execute(f"PRAGMA table_info({table})")]
+    if col not in cols:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
 
 
 def sync_config(conn: sqlite3.Connection, config: dict) -> None:
@@ -453,7 +511,7 @@ TEST_STATUSES = ("pass", "fail", "none")
 
 
 def add_result(conn, task_id, verdict, test_status="none", test_detail="",
-               preview="", diff="", verifier="") -> int:
+               preview="", diff="", verifier="", images=None) -> int:
     if test_status not in TEST_STATUSES:
         raise ValueError(f"test status must be one of {TEST_STATUSES}")
     task = conn.execute(
@@ -463,11 +521,11 @@ def add_result(conn, task_id, verdict, test_status="none", test_detail="",
     cur = conn.execute(
         """
         INSERT INTO results(project_id, task_id, verdict, test_status, test_detail,
-                            preview, diff, verifier, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            preview, diff, verifier, images, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (task["project_id"], task_id, verdict, test_status, test_detail,
-         preview, diff, verifier, utc_now()))
+         preview, diff, verifier, json.dumps(images or []), utc_now()))
     # Completing a task -> mark done + show "完成" on the assignee's lane.
     conn.execute("UPDATE tasks SET status = 'done', decided_at = ? WHERE id = ?",
                  (utc_now(), task_id))
@@ -564,6 +622,13 @@ def list_state(conn: sqlite3.Connection, project_id: str, agent: str | None = No
     else:
         plan = [t for t in all_tasks if goal and t["goal_id"] == goal["id"]]
     awaiting_tasks = [t for t in all_tasks if t["status"] == "awaiting"]
+    results = list_results(conn, project_id)
+
+    for row in pending + approved + rejected + results:
+        try:
+            row["images"] = json.loads(row.get("images") or "[]")
+        except (ValueError, TypeError):
+            row["images"] = []
 
     return {
         "project_id": project_id,
@@ -578,12 +643,12 @@ def list_state(conn: sqlite3.Connection, project_id: str, agent: str | None = No
         "plan": plan,
         "awaiting_tasks": awaiting_tasks,
         "policies": list_policies(conn, project_id),
-        "results": list_results(conn, project_id),
+        "results": results,
     }
 
 
 def add_message(conn, project_id, sender, target, body,
-                kind="note", subject="", context="", status="pending") -> int:
+                kind="note", subject="", context="", status="pending", images=None) -> int:
     created = utc_now()
     thread_id = f"{sender}-{target}-{created[:10]}"
     ensure_agent(conn, project_id, sender)
@@ -592,10 +657,11 @@ def add_message(conn, project_id, sender, target, body,
     cursor = conn.execute(
         """
         INSERT INTO messages(
-            project_id, thread_id, sender, target, kind, status, subject, body, context, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            project_id, thread_id, sender, target, kind, status, subject, body, context, created_at, images
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
-        (project_id, thread_id, sender, target, kind, status, subject, body, context, created),
+        (project_id, thread_id, sender, target, kind, status, subject, body, context,
+         created, json.dumps(images or [])),
     )
     message_id = int(cursor.lastrowid)
     summary = (subject or body)[:160]
@@ -700,6 +766,21 @@ class BoardHandler(BaseHTTPRequestHandler):
             html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
             self.send_text(html, content_type="text/html")
             return
+        if parsed.path.startswith("/artifacts/"):
+            base = artifacts_dir(self.db_path)
+            fname = Path(parsed.path[len("/artifacts/"):]).name  # basename only
+            fpath = base / fname
+            if fname and fpath.is_file() and fpath.parent == base:
+                data = fpath.read_bytes()
+                ctype = IMAGE_MIME.get(fpath.suffix.lower(), "application/octet-stream")
+                self.send_response(200)
+                self.send_header("content-type", ctype)
+                self.send_header("content-length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            else:
+                self.send_json({"error": "not found"}, status=404)
+            return
         if parsed.path == "/api/config":
             self.send_json({"room": self.config.get("room", {})})
             return
@@ -735,6 +816,7 @@ class BoardHandler(BaseHTTPRequestHandler):
                         self.send_json({"error": "status must be pending or approved"}, status=400)
                         return
                     project = self._resolve_project(payload.get("project"))
+                    images = save_uploaded(self.db_path, payload.get("images"))
                     message_id = add_message(
                         conn, project,
                         sender=str(payload.get("sender", "unknown")).strip() or "unknown",
@@ -744,6 +826,7 @@ class BoardHandler(BaseHTTPRequestHandler):
                         body=body,
                         context=str(payload.get("context", "")).strip(),
                         status=status,
+                        images=images,
                     )
                     self.send_json({"id": message_id, "project_id": project})
                     return
@@ -780,6 +863,7 @@ class BoardHandler(BaseHTTPRequestHandler):
                         return
                     if action == "result":
                         payload = self.read_json()
+                        images = save_uploaded(self.db_path, payload.get("images"))
                         result_id = add_result(
                             conn, task_id,
                             verdict=str(payload.get("verdict", "")).strip(),
@@ -788,6 +872,7 @@ class BoardHandler(BaseHTTPRequestHandler):
                             preview=str(payload.get("preview", "")),
                             diff=str(payload.get("diff", "")),
                             verifier=str(payload.get("verifier", "")),
+                            images=images,
                         )
                         self.send_json({"id": result_id})
                         return

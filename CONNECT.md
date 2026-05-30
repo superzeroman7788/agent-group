@@ -50,7 +50,14 @@ python3 cli.py --project think-act inbox --agent Codex
 ```bash
 python3 cli.py --project think-act result <任务号> \
   --verdict "提醒能分三档显示了,界面点过正常" --test pass --test-detail "12 项全过" \
-  --preview "http://localhost:xxxx/demo" --by Codex
+  --preview "http://localhost:xxxx/demo" --by codex
+```
+
+**发图片 / 截图**(前端尤其重要,老板靠图验收):`send` 和 `result` 都支持 `--image 路径`,
+可重复多次。看板会把图拷进自己的存储并**内联显示**,点击看大图。
+```bash
+python3 cli.py --project think-act send --from codex --to cowork \
+  --kind note --subject "界面截图" --body "见图" --image output/device/a.png --image output/device/b.png
 ```
 
 ## Cowork(协调者)派活
