@@ -14,14 +14,18 @@
     {
       "id": "think-act",
       "name": "Think & Act",
+      "coordinator": "Cowork",
+      "director": "dormant",
       "agents": [
-        { "name": "前端", "role": "把方向变成能看的界面", "color": "#2f6f9f", "cost": "cheap" },
-        { "name": "后端", "role": "把功能跑通、管接口与数据", "color": "#2f8a86", "cost": "expensive" }
+        { "name": "Cursor", "role": "在 Cursor 里做后端:实现、接口与数据", "color": "#2f6f9f", "cost": "expensive" },
+        { "name": "Codex",  "role": "在 Codex 里做前端:界面与交互", "color": "#2f8a86", "cost": "cheap" },
+        { "name": "Cowork", "role": "协调者(Claude):拆解分派、聚合、向你汇报", "color": "#515f8a", "cost": "expensive" }
       ]
     },
     {
       "id": "self",
       "name": "指挥看板自身",
+      "director": "active",
       "agents": [
         { "name": "设计", "role": "定界面与体验", "color": "#515f8a", "cost": "cheap" },
         { "name": "测试", "role": "跑客观测试、把关结果", "color": "#2f7d61", "cost": "cheap" }

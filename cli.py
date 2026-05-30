@@ -137,9 +137,13 @@ def cmd_task(args: argparse.Namespace) -> None:
     conn, config = _conn(args)
     project = _resolve_project(config, args.project)
     if args.task_action == "list":
-        goal = room.latest_goal(conn, project)
-        tasks = room.list_tasks(conn, project, goal_id=goal["id"]) if goal else []
-        print(json.dumps(tasks, ensure_ascii=False, indent=2))
+        print(json.dumps(room.list_tasks(conn, project), ensure_ascii=False, indent=2))
+    elif args.task_action == "add":
+        if not (args.title and args.to and args.action):
+            raise SystemExit("task add 需要 --title、--to、--action")
+        t = room.assign_task(conn, project, args.title, args.to, args.action, by=args.by)
+        print(f"[{project}] 已派活 #{t['id']}「{t['title']}」→ {t['assignee']} "
+              f"[{room.LEVEL_LABELS[t['level']]}]")
     else:
         room.decide_task(conn, args.id, "approved" if args.task_action == "approve" else "rejected")
         label = "批准" if args.task_action == "approve" else "拒绝"
@@ -201,9 +205,13 @@ def build_parser() -> argparse.ArgumentParser:
     policy_list = policy_sub.add_parser("list", help="Show the project's policy table")
     policy_list.set_defaults(func=cmd_policy_list)
 
-    task = sub.add_parser("task", help="List or decide Director tasks")
-    task.add_argument("task_action", choices=["list", "approve", "reject"])
+    task = sub.add_parser("task", help="List / add / decide tasks")
+    task.add_argument("task_action", choices=["list", "add", "approve", "reject"])
     task.add_argument("id", type=int, nargs="?")
+    task.add_argument("--title", help="任务标题(add)")
+    task.add_argument("--to", help="指派给哪个成员(add)")
+    task.add_argument("--action", choices=list(room.ACTION_META), help="动作类别(add)")
+    task.add_argument("--by", default="", help="谁派的(add)")
     task.set_defaults(func=cmd_task)
 
     result = sub.add_parser("result", help="Submit a plain-language verification card for a task")

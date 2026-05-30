@@ -103,7 +103,11 @@ h1 { margin: 0; font-size: clamp(32px, 5vw, 60px); line-height: .92; max-width: 
 .director { border: 1px solid var(--line); background: rgba(246,249,252,.82); padding: 14px; }
 .goalbar { display: flex; gap: 10px; margin-bottom: 12px; }
 .goalbar input { flex: 1; }
+.goalbar select { width: auto; min-width: 110px; }
 .goalbar .btn { white-space: nowrap; }
+.dormant { border: 1px solid var(--line); border-left: 3px solid var(--indigo);
+  background: rgba(81,95,138,.08); padding: 10px 12px; margin-bottom: 12px;
+  font-size: 13px; color: var(--ink); }
 .plan-summary { color: var(--ink); font: 700 14px/1.5 var(--sans); margin-bottom: 10px; }
 .plan-summary .muted { color: var(--muted); font-weight: 400; }
 .plan { display: grid; gap: 8px; }
@@ -217,11 +221,18 @@ textarea { min-height: 96px; resize: vertical; }
   <div class="section-label">成员泳道 · 每个成员现在在做什么</div>
   <section class="lanes" id="lanes"></section>
 
-  <div class="section-label">Director · 给个目标,它来拆解 + 分派 + 定档</div>
+  <div class="section-label" id="directorLabel">Director · 给个目标,它来拆解 + 分派 + 定档</div>
   <section class="director">
+    <div id="dormantBanner" class="dormant" style="display:none"></div>
     <form id="goalForm" class="goalbar">
       <input id="goalInput" name="goal" placeholder="用大白话写个目标,例如:做一个提醒分类功能并上线">
       <button class="btn primary" type="submit">交给 Director</button>
+    </form>
+    <form id="assignForm" class="goalbar" style="display:none">
+      <input id="assignTitle" placeholder="派一件活,例如:把提醒接口接上前端">
+      <select id="assignTo" aria-label="指派给"></select>
+      <select id="assignAction" aria-label="动作类别"></select>
+      <button class="btn primary" type="submit">派活</button>
     </form>
     <div id="planSummary" class="plan-summary"></div>
     <div id="plan" class="plan"></div>
@@ -429,19 +440,8 @@ function taskCard(t, gate) {
     </div>`;
 }
 
-function renderDirector() {
-  const plan = state.plan || [];
-  if (state.goal && plan.length) {
-    const c = { auto: 0, notify: 0, approve: 0 };
-    plan.forEach((t) => { c[t.level] = (c[t.level] || 0) + 1; });
-    $("planSummary").innerHTML = `目标:${escapeHtml(state.goal.text)}　`
-      + `<span class="muted">拆成 ${plan.length} 个任务 · 自主 ${c.auto} · 事后通知 ${c.notify} · 等你批准 ${c.approve}</span>`;
-    $("plan").innerHTML = plan.map((t) => taskCard(t, false)).join("");
-  } else {
-    $("planSummary").innerHTML = `<span class="muted">还没有目标。在上面写一个,交给 Director 拆解。</span>`;
-    $("plan").innerHTML = "";
-  }
-  $("policyTable").innerHTML = (state.policies || []).map((p) => {
+function renderPolicyRows() {
+  return (state.policies || []).map((p) => {
     const lv = LEVEL_META[p.level] || { label: p.level, cls: "" };
     return `<div class="policy-row">
       <span class="pr-label">${escapeHtml(p.label)}</span>
@@ -449,6 +449,55 @@ function renderDirector() {
       <span class="pr-reason">${escapeHtml(p.reason)}</span>
     </div>`;
   }).join("");
+}
+
+function levelCounts(plan) {
+  const c = { auto: 0, notify: 0, approve: 0 };
+  plan.forEach((t) => { c[t.level] = (c[t.level] || 0) + 1; });
+  return c;
+}
+
+function renderDirector() {
+  const meta = state.project || { director: "active", coordinator: "" };
+  const dormant = meta.director === "dormant";
+  const plan = state.plan || [];
+
+  // 切换:Director 主动 vs 协调者模式
+  $("goalForm").style.display = dormant ? "none" : "";
+  $("assignForm").style.display = dormant ? "flex" : "none";
+  $("dormantBanner").style.display = dormant ? "block" : "none";
+
+  if (dormant) {
+    $("directorLabel").textContent = "协调者派活 · 本项目由人来协调,Director 休眠";
+    $("dormantBanner").innerHTML = `本项目由 <b>${escapeHtml(meta.coordinator || "协调者")}</b> 协调,`
+      + `Director 休眠。任务由协调者直接指派,仍走同一套策略闸门(结构性/不可逆才要你批)。`;
+    const workers = (state.agents || []).filter((a) => !a.is_human);
+    $("assignTo").innerHTML = workers
+      .map((a) => `<option value="${escapeHtml(a.name)}">${escapeHtml(a.name)}</option>`).join("");
+    $("assignAction").innerHTML = (state.policies || [])
+      .map((p) => `<option value="${escapeHtml(p.action_class)}">${escapeHtml(p.label)}</option>`).join("");
+    if (plan.length) {
+      const c = levelCounts(plan);
+      $("planSummary").innerHTML = `<span class="muted">当前 ${plan.length} 个在办任务 · `
+        + `自主 ${c.auto} · 事后通知 ${c.notify} · 等你批准 ${c.approve}</span>`;
+      $("plan").innerHTML = plan.map((t) => taskCard(t, false)).join("");
+    } else {
+      $("planSummary").innerHTML = `<span class="muted">还没有在办任务。协调者在上面派一件活。</span>`;
+      $("plan").innerHTML = "";
+    }
+  } else {
+    $("directorLabel").textContent = "Director · 给个目标,它来拆解 + 分派 + 定档";
+    if (state.goal && plan.length) {
+      const c = levelCounts(plan);
+      $("planSummary").innerHTML = `目标:${escapeHtml(state.goal.text)}　`
+        + `<span class="muted">拆成 ${plan.length} 个任务 · 自主 ${c.auto} · 事后通知 ${c.notify} · 等你批准 ${c.approve}</span>`;
+      $("plan").innerHTML = plan.map((t) => taskCard(t, false)).join("");
+    } else {
+      $("planSummary").innerHTML = `<span class="muted">还没有目标。在上面写一个,交给 Director 拆解。</span>`;
+      $("plan").innerHTML = "";
+    }
+  }
+  $("policyTable").innerHTML = renderPolicyRows();
 }
 
 function render() {
@@ -496,6 +545,23 @@ document.getElementById("goalForm").addEventListener("submit", async (event) => 
   });
   $("goalInput").value = "";
   toast("Director 已拆解");
+  await refresh();
+});
+
+document.getElementById("assignForm").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const title = $("assignTitle").value.trim();
+  if (!title || !currentProject) return;
+  const coordinator = (state.project && state.project.coordinator) || "协调者";
+  await api("/api/tasks", {
+    method: "POST",
+    body: JSON.stringify({
+      project: currentProject, title,
+      assignee: $("assignTo").value, action_class: $("assignAction").value, by: coordinator,
+    }),
+  });
+  $("assignTitle").value = "";
+  toast("已派活");
   await refresh();
 });
 

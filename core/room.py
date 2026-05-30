@@ -92,6 +92,8 @@ def load_config(path: Path = CONFIG_PATH) -> dict:
         project.setdefault("id", f"project-{index + 1}")
         project.setdefault("name", project["id"])
         project.setdefault("agents", [])
+        project.setdefault("director", "active")   # active | dormant
+        project.setdefault("coordinator", "")
     return config
 
 
@@ -122,6 +124,8 @@ def init_db(conn: sqlite3.Connection, config: dict | None = None) -> None:
         CREATE TABLE IF NOT EXISTS projects (
             id TEXT PRIMARY KEY,
             name TEXT NOT NULL,
+            director TEXT NOT NULL DEFAULT 'active',
+            coordinator TEXT NOT NULL DEFAULT '',
             created_at TEXT NOT NULL
         );
 
@@ -236,9 +240,12 @@ def sync_config(conn: sqlite3.Connection, config: dict) -> None:
     now = utc_now()
     for project in config["projects"]:
         conn.execute(
-            "INSERT INTO projects(id, name, created_at) VALUES (?, ?, ?) "
-            "ON CONFLICT(id) DO UPDATE SET name = excluded.name",
-            (project["id"], project["name"], now),
+            "INSERT INTO projects(id, name, director, coordinator, created_at) "
+            "VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(id) DO UPDATE SET name = excluded.name, "
+            "director = excluded.director, coordinator = excluded.coordinator",
+            (project["id"], project["name"], project.get("director", "active"),
+             project.get("coordinator", ""), now),
         )
         # The boss (human) is present in every project as the approval gate.
         _upsert_agent(conn, project["id"], human.get("name", "you"),
@@ -298,7 +305,15 @@ def worker_agents(conn: sqlite3.Connection, project_id: str) -> list[str]:
 
 def list_projects(conn: sqlite3.Connection) -> list[dict]:
     return [row_to_dict(r) for r in conn.execute(
-        "SELECT id, name FROM projects ORDER BY rowid")]
+        "SELECT id, name, director, coordinator FROM projects ORDER BY rowid")]
+
+
+def project_meta(conn: sqlite3.Connection, project_id: str) -> dict:
+    row = conn.execute(
+        "SELECT id, name, director, coordinator FROM projects WHERE id = ?",
+        (project_id,)).fetchone()
+    return row_to_dict(row) if row else {"id": project_id, "name": project_id,
+                                         "director": "active", "coordinator": ""}
 
 
 def project_agents(conn: sqlite3.Connection, project_id: str) -> list[dict]:
@@ -360,6 +375,38 @@ def add_task(conn, project_id, goal_id, title, assignee, action_class,
     if commit:
         conn.commit()
     return int(cur.lastrowid)
+
+
+def coordinator_goal(conn, project_id: str) -> int:
+    """A standing goal that holds tasks a human/coordinator assigns directly
+    (used when the Director is dormant for the project)."""
+    row = conn.execute(
+        "SELECT id FROM goals WHERE project_id = ? AND text = ? ORDER BY id LIMIT 1",
+        (project_id, "协调者指派")).fetchone()
+    if row:
+        return row["id"]
+    return create_goal(conn, project_id, "协调者指派")
+
+
+def assign_task(conn, project_id, title, assignee, action_class, by="") -> dict:
+    """Coordinator assigns a single task. Runs through the SAME policy gating."""
+    if action_class not in ACTION_META:
+        raise ValueError(f"unknown action class '{action_class}'")
+    ensure_agent(conn, project_id, assignee)
+    goal_id = coordinator_goal(conn, project_id)
+    level = policy_level(conn, project_id, action_class)
+    status = {"auto": "auto", "notify": "notify", "approve": "awaiting"}[level]
+    meta = ACTION_META[action_class]
+    gate = meta["reason"] if level == meta["level"] else \
+        f"本项目把「{meta['label']}」设为{LEVEL_LABELS[level]}"
+    reason = f"{gate} · 由{by or '协调者'}指派"
+    task_id = add_task(conn, project_id, goal_id, title, assignee, action_class,
+                       level, status, reason, commit=False)
+    if level in ("auto", "notify"):
+        record_event(conn, project_id, assignee, "received", title, None, commit=False)
+    conn.commit()
+    return {"id": task_id, "title": title, "assignee": assignee,
+            "action_class": action_class, "level": level, "status": status, "reason": reason}
 
 
 def latest_goal(conn: sqlite3.Connection, project_id: str) -> dict | None:
@@ -508,12 +555,19 @@ def list_state(conn: sqlite3.Connection, project_id: str, agent: str | None = No
         FROM messages WHERE project_id = ?
         """, (project_id,)).fetchone())
 
+    meta = project_meta(conn, project_id)
+    all_tasks = list_tasks(conn, project_id)
     goal = latest_goal(conn, project_id)
-    plan = list_tasks(conn, project_id, goal_id=goal["id"]) if goal else []
-    awaiting_tasks = [t for t in list_tasks(conn, project_id) if t["status"] == "awaiting"]
+    if meta["director"] == "dormant":
+        # Coordinator-driven: show all open tasks, not just the latest goal's.
+        plan = [t for t in all_tasks if t["status"] != "done"]
+    else:
+        plan = [t for t in all_tasks if goal and t["goal_id"] == goal["id"]]
+    awaiting_tasks = [t for t in all_tasks if t["status"] == "awaiting"]
 
     return {
         "project_id": project_id,
+        "project": meta,
         "agents": agents,
         "pending": pending,
         "approved": approved,
@@ -700,6 +754,19 @@ class BoardHandler(BaseHTTPRequestHandler):
                     project = self._resolve_project(payload.get("project"))
                     result = director.plan(conn, project, str(payload.get("goal", "")))
                     self.send_json(result)
+                    return
+
+                if parsed.path == "/api/tasks":
+                    payload = self.read_json()
+                    project = self._resolve_project(payload.get("project"))
+                    task = assign_task(
+                        conn, project,
+                        title=str(payload.get("title", "")).strip(),
+                        assignee=str(payload.get("assignee", "")).strip(),
+                        action_class=str(payload.get("action_class", "")).strip(),
+                        by=str(payload.get("by", "")).strip(),
+                    )
+                    self.send_json(task)
                     return
 
                 parts = parsed.path.strip("/").split("/")
