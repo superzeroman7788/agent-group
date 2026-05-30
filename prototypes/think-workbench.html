@@ -1,0 +1,757 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Think 项目工作台 · 轻量原型</title>
+<style>
+:root {
+  --bg: #f4f7fb;
+  --surface: #ffffff;
+  --surface-soft: #f8fafd;
+  --ink: #172033;
+  --muted: #68758a;
+  --faint: #98a4b7;
+  --line: #dde5f0;
+  --line-strong: #c9d4e4;
+  --blue: #1d70f5;
+  --blue-soft: #eaf2ff;
+  --green: #16805f;
+  --green-soft: #e7f5ef;
+  --amber: #a76a00;
+  --amber-soft: #fff4dc;
+  --red: #b43d4a;
+  --red-soft: #fff0f2;
+  --violet: #6257c8;
+  --violet-soft: #f0efff;
+  --shadow: 0 18px 50px rgba(28, 45, 74, .08);
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  --sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  min-height: 100vh;
+  color: var(--ink);
+  font-family: var(--sans);
+  background:
+    linear-gradient(180deg, rgba(255,255,255,.74), rgba(255,255,255,0) 280px),
+    radial-gradient(circle at 18% 0%, rgba(29,112,245,.08), transparent 28%),
+    var(--bg);
+}
+button, input, textarea { font: inherit; }
+button { cursor: pointer; }
+.app {
+  min-height: 100vh;
+  display: grid;
+  grid-template-columns: 244px minmax(0, 1fr);
+}
+.side {
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  padding: 22px 16px;
+  border-right: 1px solid var(--line);
+  background: rgba(255,255,255,.76);
+  backdrop-filter: blur(18px);
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 2px 6px 20px;
+}
+.logo {
+  width: 34px;
+  height: 34px;
+  display: grid;
+  place-items: center;
+  color: #fff;
+  background: var(--blue);
+  border-radius: 10px;
+  font-weight: 800;
+  box-shadow: 0 10px 24px rgba(29,112,245,.28);
+}
+.brand strong { display: block; font-size: 15px; }
+.brand span { display: block; margin-top: 2px; color: var(--muted); font-size: 12px; }
+.nav { display: grid; gap: 6px; }
+.nav button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  border: 0;
+  border-radius: 10px;
+  padding: 11px 12px;
+  color: var(--muted);
+  background: transparent;
+  text-align: left;
+}
+.nav button:hover { background: var(--surface-soft); color: var(--ink); }
+.nav button.active {
+  color: var(--blue);
+  background: var(--blue-soft);
+  font-weight: 700;
+}
+.ico {
+  width: 22px;
+  height: 22px;
+  display: grid;
+  place-items: center;
+  border: 1px solid currentColor;
+  border-radius: 7px;
+  font: 700 12px/1 var(--mono);
+}
+.side-note {
+  position: absolute;
+  left: 16px;
+  right: 16px;
+  bottom: 18px;
+  padding: 12px;
+  color: var(--muted);
+  background: var(--surface-soft);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  font-size: 12px;
+  line-height: 1.55;
+}
+.main { padding: 28px clamp(24px, 4vw, 52px) 56px; }
+.topbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 20px;
+  margin-bottom: 24px;
+}
+.crumb { color: var(--muted); font-size: 13px; }
+h1 {
+  margin: 8px 0 0;
+  font-size: 30px;
+  letter-spacing: 0;
+}
+.actions { display: flex; gap: 10px; align-items: center; }
+.btn {
+  border: 1px solid var(--line-strong);
+  border-radius: 9px;
+  background: var(--surface);
+  color: var(--ink);
+  padding: 9px 13px;
+  font-weight: 700;
+}
+.btn.primary { background: var(--blue); border-color: var(--blue); color: #fff; }
+.btn.ghost { color: var(--muted); }
+.btn.good { color: var(--green); border-color: rgba(22,128,95,.25); background: var(--green-soft); }
+.btn.bad { color: var(--red); border-color: rgba(180,61,74,.2); background: var(--red-soft); }
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 24px;
+  padding: 4px 8px;
+  border-radius: 999px;
+  background: var(--surface-soft);
+  color: var(--muted);
+  border: 1px solid var(--line);
+  font-size: 12px;
+  font-weight: 700;
+}
+.chip.blue { color: var(--blue); background: var(--blue-soft); border-color: rgba(29,112,245,.16); }
+.chip.green { color: var(--green); background: var(--green-soft); border-color: rgba(22,128,95,.16); }
+.chip.amber { color: var(--amber); background: var(--amber-soft); border-color: rgba(167,106,0,.18); }
+.chip.red { color: var(--red); background: var(--red-soft); border-color: rgba(180,61,74,.16); }
+.page { display: none; animation: enter .24s ease-out; }
+.page.active { display: block; }
+@keyframes enter {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.grid-2 {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(320px, .85fr);
+  gap: 18px;
+}
+.panel {
+  background: rgba(255,255,255,.86);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  box-shadow: var(--shadow);
+}
+.panel.flat { box-shadow: none; }
+.panel-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 16px;
+  padding: 15px 16px;
+  border-bottom: 1px solid var(--line);
+}
+.panel-head h2 { margin: 0; font-size: 16px; }
+.panel-body { padding: 16px; }
+.muted { color: var(--muted); }
+.small { font-size: 12px; }
+.input-card {
+  padding: 16px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+.field-label {
+  display: flex;
+  justify-content: space-between;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 800;
+  margin-bottom: 8px;
+}
+textarea {
+  width: 100%;
+  min-height: 142px;
+  resize: vertical;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 12px;
+  color: var(--ink);
+  background: var(--surface-soft);
+  outline: none;
+  line-height: 1.55;
+}
+.model-card {
+  margin-top: 14px;
+  border: 1px solid rgba(29,112,245,.18);
+  background: linear-gradient(180deg, #ffffff, #f7fbff);
+  border-radius: 12px;
+  overflow: hidden;
+}
+.model-card header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 12px 14px;
+  border-bottom: 1px solid rgba(29,112,245,.14);
+}
+.sections { display: grid; gap: 10px; padding: 14px; }
+.section-row {
+  display: grid;
+  grid-template-columns: 112px minmax(0, 1fr);
+  gap: 14px;
+  padding: 10px;
+  border-radius: 10px;
+  background: rgba(248,250,253,.82);
+}
+.section-row b { font-size: 13px; }
+.section-row p { margin: 0; color: var(--muted); line-height: 1.55; font-size: 13px; }
+.conclusion {
+  min-height: 206px;
+  display: grid;
+  gap: 12px;
+}
+.conclusion .draft {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #fff;
+  padding: 14px;
+  line-height: 1.62;
+}
+.doc-layout {
+  display: grid;
+  grid-template-columns: 360px minmax(0, 1fr);
+  gap: 18px;
+}
+.doc-list { display: grid; gap: 8px; }
+.doc-item {
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  padding: 12px;
+  background: var(--surface);
+}
+.doc-item.active { border-color: rgba(29,112,245,.32); background: var(--blue-soft); }
+.doc-title { display: flex; justify-content: space-between; gap: 10px; font-weight: 800; }
+.doc-meta { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+.preview {
+  min-height: 520px;
+  padding: 22px;
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  line-height: 1.7;
+}
+.preview h2 { margin-top: 0; }
+.preview pre {
+  white-space: pre-wrap;
+  background: #f7f9fc;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 12px;
+  color: #324052;
+  font: 13px/1.7 var(--mono);
+}
+.tabs {
+  display: inline-flex;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface-soft);
+}
+.tabs button {
+  border: 0;
+  border-radius: 8px;
+  padding: 7px 12px;
+  color: var(--muted);
+  background: transparent;
+  font-weight: 800;
+}
+.tabs button.active { color: var(--ink); background: var(--surface); box-shadow: 0 2px 10px rgba(30,45,70,.08); }
+.review-list, .trace-list { display: grid; gap: 12px; }
+.review-card, .trace-card {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 13px;
+  padding: 14px;
+}
+.review-card.unread { border-left: 4px solid var(--blue); }
+.review-top, .trace-top {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  align-items: start;
+}
+.review-title, .trace-title { font-weight: 900; }
+.review-summary, .trace-body {
+  margin-top: 10px;
+  color: var(--muted);
+  line-height: 1.58;
+  font-size: 14px;
+}
+.kv {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0,1fr));
+  gap: 8px;
+  margin-top: 12px;
+}
+.kv div {
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface-soft);
+}
+.kv span { display: block; color: var(--muted); font-size: 11px; font-weight: 800; }
+.kv b { display: block; margin-top: 5px; font-size: 14px; }
+.review-actions { display: flex; gap: 8px; margin-top: 12px; }
+.role-head {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 14px;
+  align-items: center;
+  margin-bottom: 16px;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: rgba(255,255,255,.78);
+}
+.role-head h2 { margin: 0; font-size: 19px; }
+.heartbeat {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(120px,1fr));
+  gap: 8px;
+  min-width: 420px;
+}
+.metric {
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+}
+.metric span { color: var(--muted); font-size: 11px; font-weight: 800; }
+.metric b { display: block; margin-top: 5px; }
+.agent-output {
+  margin-top: 10px;
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: #fbfcff;
+  font: 13px/1.7 var(--mono);
+  white-space: pre-wrap;
+  color: #2d3748;
+}
+.link-row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+.empty-note {
+  border: 1px dashed var(--line-strong);
+  border-radius: 12px;
+  padding: 22px;
+  color: var(--muted);
+  text-align: center;
+  background: rgba(255,255,255,.58);
+}
+@media (max-width: 1050px) {
+  .app { grid-template-columns: 1fr; }
+  .side { position: relative; height: auto; }
+  .side-note { position: static; margin-top: 14px; }
+  .grid-2, .doc-layout { grid-template-columns: 1fr; }
+  .role-head { grid-template-columns: 1fr; }
+  .heartbeat { min-width: 0; }
+}
+</style>
+</head>
+<body>
+<div class="app">
+  <aside class="side">
+    <div class="brand">
+      <div class="logo">T</div>
+      <div>
+        <strong>Think 项目工作台</strong>
+        <span>轻量 PM 协作原型</span>
+      </div>
+    </div>
+    <nav class="nav" aria-label="主导航">
+      <button class="active" data-page="discussion"><span class="ico">D</span>讨论区</button>
+      <button data-page="docs"><span class="ico">M</span>项目文档</button>
+      <button data-page="boss"><span class="ico">B</span>老板</button>
+      <button data-page="pm"><span class="ico">P</span>Codex PM</button>
+      <button data-page="cursor"><span class="ico">C</span>Cursor 后端</button>
+      <button data-page="frontend"><span class="ico">F</span>Codex 前端</button>
+    </nav>
+    <div class="side-note">
+      当前版本只保留四件事:讨论形成结论、文档沉淀、老板复核、角色痕迹。统计图表和总结辅助工具放到下一版。
+    </div>
+  </aside>
+
+  <main class="main">
+    <section id="discussion" class="page active">
+      <div class="topbar">
+        <div>
+          <div class="crumb">Think 项目 / 讨论区</div>
+          <h1>讨论区 · 形成老板结论</h1>
+        </div>
+        <div class="actions">
+          <span class="chip blue">主模型负责综合</span>
+          <button class="btn primary">确认并写入项目文档</button>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div>
+          <div class="input-card">
+            <div class="field-label">
+              <span>老板先说</span>
+              <span>不是聊天记录,是结论生成入口</span>
+            </div>
+            <textarea>我想把现在的协作工具收窄成 Think 项目的轻量工作台。细节不要都问我,由 Codex PM 记录和分发;重要变更才给我审核。先不要做图表和成本。</textarea>
+            <div class="actions" style="margin-top:10px; justify-content:flex-end">
+              <button class="btn ghost">保存草稿</button>
+              <button class="btn primary">让主模型推演</button>
+            </div>
+          </div>
+
+          <div class="model-card">
+            <header>
+              <strong>主模型推演</strong>
+              <span class="chip green">可加入评论员,但最终归入老板结论</span>
+            </header>
+            <div class="sections">
+              <div class="section-row">
+                <b>背景理解</b>
+                <p>当前痛点不是缺更多 agent,而是协作细节没有稳定留存。老板需要少看细节,但关键事项必须被升级。</p>
+              </div>
+              <div class="section-row">
+                <b>方案建议</b>
+                <p>把 cowork 的重调度职责下放为轻量 Codex PM:拆任务、发任务、记录进展、请求复核。看板按角色展示痕迹。</p>
+              </div>
+              <div class="section-row">
+                <b>待确认问题</b>
+                <p>哪些事项必须升级老板:接口契约、schema、预算/外发、任务完成复核。普通代码实现只留痕。</p>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <aside class="panel">
+          <div class="panel-head">
+            <h2>老板结论草案</h2>
+            <button class="btn">邀请评论员补充意见</button>
+          </div>
+          <div class="panel-body conclusion">
+            <div class="draft">
+              <b>本轮产品决策</b><br>
+              下一片先做分页面的轻量工作台:讨论区、项目文档、老板审核页、各角色痕迹页。Codex PM 作为轻量项目经理,负责把讨论结论转成任务并留痕;重要事项进入老板页复核。暂不做图表、成本、跨项目总览。
+            </div>
+            <div class="empty-note">
+              评论员意见会被主模型吸收进这份结论,不会作为独立角色绕过老板。
+            </div>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <section id="docs" class="page">
+      <div class="topbar">
+        <div>
+          <div class="crumb">Think 项目 / 项目文档</div>
+          <h1>项目文档</h1>
+        </div>
+        <div class="actions">
+          <button class="btn">新增文档</button>
+          <button class="btn primary">写入老板结论</button>
+        </div>
+      </div>
+      <div class="doc-layout">
+        <div class="panel flat">
+          <div class="panel-head"><h2>文档列表</h2><span class="chip">5 份</span></div>
+          <div class="panel-body doc-list">
+            <article class="doc-item active">
+              <div class="doc-title"><span>产品规格.md</span><span class="chip blue">老板结论</span></div>
+              <div class="doc-meta"><span class="chip">今天 18:10</span><span class="chip">owner: Codex PM</span></div>
+            </article>
+            <article class="doc-item">
+              <div class="doc-title"><span>接口契约.md</span><span class="chip amber">需复核</span></div>
+              <div class="doc-meta"><span class="chip">今天 17:30</span><span class="chip">owner: Cursor</span></div>
+            </article>
+            <article class="doc-item">
+              <div class="doc-title"><span>STATUS.md</span><span class="chip green">同步中</span></div>
+              <div class="doc-meta"><span class="chip">今天 17:24</span><span class="chip">owner: all</span></div>
+            </article>
+            <article class="doc-item">
+              <div class="doc-title"><span>今日任务.md</span><span class="chip">自动留存</span></div>
+              <div class="doc-meta"><span class="chip">今天 16:58</span><span class="chip">owner: Codex PM</span></div>
+            </article>
+            <article class="doc-item">
+              <div class="doc-title"><span>决策记录.md</span><span class="chip">只追加</span></div>
+              <div class="doc-meta"><span class="chip">昨天 22:41</span><span class="chip">owner: 老板</span></div>
+            </article>
+          </div>
+        </div>
+        <article class="preview">
+          <h2>产品规格.md</h2>
+          <p><b>当前阶段:</b> Think 项目轻量工作台,先解决协作留痕与老板复核。</p>
+          <pre>## 本轮范围
+- 讨论区: 老板输入目标,主模型形成结论
+- 项目文档: 承接规格、契约、STATUS、决策记录
+- 老板页: 未读 / 全部,只处理需要拍板的审核
+- 角色页: 展示 PM、后端、前端的工作痕迹
+
+## 暂不做
+- 总览图表
+- 成本仪表盘
+- 跨项目统一队列
+- 自动驾驶</pre>
+        </article>
+      </div>
+    </section>
+
+    <section id="boss" class="page">
+      <div class="topbar">
+        <div>
+          <div class="crumb">Think 项目 / 角色 / 老板</div>
+          <h1>老板 · 待批复审核</h1>
+        </div>
+        <div class="tabs" data-tabs="boss">
+          <button class="active" data-filter="unread">未读</button>
+          <button data-filter="all">全部</button>
+        </div>
+      </div>
+      <div class="review-list">
+        <article class="review-card unread" data-read="false">
+          <div class="review-top">
+            <div>
+              <div class="review-title">接口契约变更需要确认</div>
+              <div class="small muted">来源: Codex PM / Cursor 后端 · 今天 17:30</div>
+            </div>
+            <span class="chip amber">change_contract</span>
+          </div>
+          <div class="review-summary">plan-generate 并入当天命中的 routine,会影响前端时间线渲染与 source 字段处理。PM 建议按方案 B 执行。</div>
+          <div class="kv">
+            <div><span>影响面</span><b>前后端契约</b></div>
+            <div><span>风险</span><b>中</b></div>
+            <div><span>建议</span><b>批准后执行</b></div>
+          </div>
+          <div class="review-actions">
+            <button class="btn">查看</button><button class="btn good">通过</button><button class="btn bad">退回</button>
+          </div>
+        </article>
+        <article class="review-card unread" data-read="false">
+          <div class="review-top">
+            <div>
+              <div class="review-title">Task 05 结果复核</div>
+              <div class="small muted">来源: Codex 前端 · 今天 16:45</div>
+            </div>
+            <span class="chip green">result_review</span>
+          </div>
+          <div class="review-summary">点选微调已完成:删除任务、改时间、切换星标、加一项;真机录屏和 Supabase 表截图已归档。</div>
+          <div class="review-actions">
+            <button class="btn">查看结果</button><button class="btn good">通过</button><button class="btn bad">退回</button>
+          </div>
+        </article>
+        <article class="review-card" data-read="true">
+          <div class="review-top">
+            <div>
+              <div class="review-title">routines 表 + RLS + CRUD</div>
+              <div class="small muted">来源: Cowork / Cursor · 今天 15:25</div>
+            </div>
+            <span class="chip">已处理</span>
+          </div>
+          <div class="review-summary">已批准 schema 闸门。后端按 migration → RLS → result 卡顺序执行。</div>
+        </article>
+      </div>
+    </section>
+
+    <section id="pm" class="page role-page" data-role="pm">
+      <div class="topbar">
+        <div>
+          <div class="crumb">Think 项目 / 角色 / Codex PM</div>
+          <h1>Codex PM · 交流痕迹</h1>
+        </div>
+        <div class="tabs" data-tabs="pm"><button class="active" data-filter="unread">未读</button><button data-filter="all">全部</button></div>
+      </div>
+      <div class="role-head">
+        <div>
+          <h2>轻量项目经理</h2>
+          <div class="muted small" style="margin-top:6px">职责:接收老板结论、拆任务、分派、记录、向老板升级关键事项。</div>
+        </div>
+        <div class="heartbeat">
+          <div class="metric"><span>最近同步</span><b>7 分钟前</b></div>
+          <div class="metric"><span>当前状态</span><b>等待老板复核</b></div>
+          <div class="metric"><span>未读痕迹</span><b>2</b></div>
+        </div>
+      </div>
+      <div class="trace-list">
+        <article class="trace-card" data-read="false">
+          <div class="trace-top"><div><div class="trace-title">收到老板结论并转为任务入口</div><div class="small muted">event: received · 18:12</div></div><span class="chip blue">unread</span></div>
+          <div class="agent-output">【输入来源】老板结论草案
+【处理结果】拆为 3 个候选任务:
+1. 建立分页面工作台原型
+2. 角色页接入真实消息/事件痕迹
+3. 老板页筛出待复核事项
+【升级判断】无需老板二次审批;普通原型实现,留痕即可。</div>
+          <div class="link-row"><span class="chip">产品规格.md</span><span class="chip">今日任务.md</span></div>
+        </article>
+        <article class="trace-card" data-read="false">
+          <div class="trace-top"><div><div class="trace-title">请求老板复核 Task 05</div><div class="small muted">message: codex → cowork → you · 16:45</div></div><span class="chip amber">review</span></div>
+          <div class="agent-output">【前端已交付】
+Task05 点选微调完成:删除任务、点时间药丸改时间、切换星标、加一项。
+【证据】
+- 录屏: output/device/task05_flow.mp4
+- 确认图: output/device/task05_flow_confirmed_final.png
+- 表截图: output/playwright/task05_tasks_table.png
+【请求】
+请老板复核结果是否符合“looks good 前微调”的产品方向。</div>
+        </article>
+        <article class="trace-card" data-read="true">
+          <div class="trace-top"><div><div class="trace-title">向 Cursor 下发 routine 后端任务</div><div class="small muted">task assign · 15:25</div></div><span class="chip">read</span></div>
+          <div class="agent-output">【任务】建 routines 表 + RLS + CRUD
+【动作类别】change_schema
+【闸门】事前批准
+【状态】老板已批准,可开工。</div>
+        </article>
+      </div>
+    </section>
+
+    <section id="cursor" class="page role-page" data-role="cursor">
+      <div class="topbar">
+        <div>
+          <div class="crumb">Think 项目 / 角色 / Cursor 后端</div>
+          <h1>Cursor 后端 · 交流痕迹</h1>
+        </div>
+        <div class="tabs" data-tabs="cursor"><button class="active" data-filter="unread">未读</button><button data-filter="all">全部</button></div>
+      </div>
+      <div class="role-head">
+        <div>
+          <h2>后端执行角色</h2>
+          <div class="muted small" style="margin-top:6px">职责:接口、数据库、RLS、云函数、验证脚本。</div>
+        </div>
+        <div class="heartbeat">
+          <div class="metric"><span>最近同步</span><b>今天 17:30</b></div>
+          <div class="metric"><span>当前状态</span><b>执行中</b></div>
+          <div class="metric"><span>未读痕迹</span><b>1</b></div>
+        </div>
+      </div>
+      <div class="trace-list">
+        <article class="trace-card" data-read="false">
+          <div class="trace-top"><div><div class="trace-title">后端进度小结 + 诉求</div><div class="small muted">message: cursor → cowork · 今天 14:48</div></div><span class="chip blue">unread</span></div>
+          <div class="agent-output">【已交付·可引用】
+1. plan-generate v1.3 已部署云端: prompt 锁定、planned_start 返回 ISO+08:00、ai_comment 1-3 行。
+2. 稳定性: DeepSeek 透明重试;JSON 校验失败会回喂 errors;Kimi fallback 实测。
+3. 数据: 6 表 + RLS 全过;匿名 sign-in 自动建 profile。
+【当前状态】
+routine 任务书已收到,未开工;等待 change_schema / change_contract 闸门。</div>
+          <div class="link-row"><span class="chip">接口契约.md</span><span class="chip">STATUS.md</span></div>
+        </article>
+        <article class="trace-card" data-read="true">
+          <div class="trace-top"><div><div class="trace-title">收到 routine 闸门批准</div><div class="small muted">event: received · 今天 17:30</div></div><span class="chip green">approved</span></div>
+          <div class="agent-output">【决定回复】
+routine 两闸门老板已批:
+#1 routines 表(change_schema)
+#2 plan-generate 并入方案 B(change_contract)
+【执行顺序】
+000x_routines.sql → plan-generate 查 enabled routine → source=routine 输出 → 更新 STATUS 契约 → result 卡。</div>
+        </article>
+      </div>
+    </section>
+
+    <section id="frontend" class="page role-page" data-role="frontend">
+      <div class="topbar">
+        <div>
+          <div class="crumb">Think 项目 / 角色 / Codex 前端</div>
+          <h1>Codex 前端 · 交流痕迹</h1>
+        </div>
+        <div class="tabs" data-tabs="frontend"><button class="active" data-filter="unread">未读</button><button data-filter="all">全部</button></div>
+      </div>
+      <div class="role-head">
+        <div>
+          <h2>前端执行角色</h2>
+          <div class="muted small" style="margin-top:6px">职责:Android UI、端到端流程、真机验证、截图/录屏归档。</div>
+        </div>
+        <div class="heartbeat">
+          <div class="metric"><span>最近同步</span><b>今天 17:23</b></div>
+          <div class="metric"><span>当前状态</span><b>等待下一任务</b></div>
+          <div class="metric"><span>未读痕迹</span><b>1</b></div>
+        </div>
+      </div>
+      <div class="trace-list">
+        <article class="trace-card" data-read="false">
+          <div class="trace-top"><div><div class="trace-title">前端进度小结 + routine 对齐诉求</div><div class="small muted">message: codex → cowork · 今天 17:23</div></div><span class="chip blue">unread</span></div>
+          <div class="agent-output">【前端已交付】
+1. Task03 早上 60 秒文字版已跑通。
+2. Task04 looks good 存计划已跑通:先软删当天 planned,再批量插入。
+3. Task05 点选微调完成:删除、改时间、星标、加一项。
+【当前状态】
+codex inbox 为空;task list 当前为空;codex 泳道已记录 Task05 done。
+【routine 前端对齐诉求】
+等待下一块 routine 任务正式到 inbox/看板批准后开工。</div>
+          <div class="link-row"><span class="chip">task05_delivery.md</span><span class="chip">真机录屏</span><span class="chip">Supabase 截图</span></div>
+        </article>
+        <article class="trace-card" data-read="true">
+          <div class="trace-top"><div><div class="trace-title">收到我的日常页任务</div><div class="small muted">event: received · 今天 17:25</div></div><span class="chip amber">notify</span></div>
+          <div class="agent-output">【任务】
+我的日常页(routine 增删改+启停)+ 早上屏入口(方案A)
+【动作类别】implement
+【策略】事后通知
+【状态】可自主实现,完成后提交结果卡。</div>
+        </article>
+      </div>
+    </section>
+  </main>
+</div>
+
+<script>
+const navButtons = [...document.querySelectorAll(".nav button")];
+const pages = [...document.querySelectorAll(".page")];
+function showPage(id) {
+  navButtons.forEach((btn) => btn.classList.toggle("active", btn.dataset.page === id));
+  pages.forEach((page) => page.classList.toggle("active", page.id === id));
+}
+navButtons.forEach((btn) => btn.addEventListener("click", () => showPage(btn.dataset.page)));
+
+document.querySelectorAll(".tabs").forEach((tabs) => {
+  tabs.addEventListener("click", (event) => {
+    const btn = event.target.closest("button[data-filter]");
+    if (!btn) return;
+    tabs.querySelectorAll("button").forEach((b) => b.classList.toggle("active", b === btn));
+    const page = tabs.closest(".page");
+    const filter = btn.dataset.filter;
+    page.querySelectorAll("[data-read]").forEach((card) => {
+      card.style.display = filter === "all" || card.dataset.read === "false" ? "" : "none";
+    });
+  });
+});
+</script>
+</body>
+</html>
