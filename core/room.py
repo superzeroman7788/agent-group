@@ -27,7 +27,9 @@ import uuid
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
+
+from core import workbench as wb
 
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"}
@@ -281,6 +283,7 @@ def init_db(conn: sqlite3.Connection, config: dict | None = None) -> None:
     _ensure_column(conn, "results", "images", "TEXT NOT NULL DEFAULT '[]'")
     if config is not None:
         sync_config(conn, config)
+    wb.init_tables(conn)
     conn.commit()
 
 
@@ -484,12 +487,26 @@ def list_tasks(conn, project_id, goal_id=None) -> list[dict]:
     return [row_to_dict(r) for r in conn.execute(query, params)]
 
 
+def require_boss_decider(conn: sqlite3.Connection, project_id: str, decided_by: str) -> None:
+    """Only the configured human (is_human=1) may approve or reject gates."""
+    row = conn.execute(
+        "SELECT is_human FROM agents WHERE project_id = ? AND name = ?",
+        (project_id, decided_by),
+    ).fetchone()
+    if not row or not row["is_human"]:
+        raise PermissionError(
+            f"only the human boss may approve or reject (got '{decided_by}')"
+        )
+
+
 def decide_task(conn, task_id, status, decided_by="you") -> None:
     if status not in {"approved", "rejected"}:
         raise ValueError("status must be approved or rejected")
     row = conn.execute(
         "SELECT project_id, assignee, title FROM tasks WHERE id = ? AND status = 'awaiting'",
         (task_id,)).fetchone()
+    if row is not None:
+        require_boss_decider(conn, row["project_id"], decided_by)
     cur = conn.execute(
         "UPDATE tasks SET status = ?, decided_at = ? WHERE id = ? AND status = 'awaiting'",
         (status, utc_now(), task_id))
@@ -692,6 +709,8 @@ def decide_message(conn, message_id, status, decided_by="you", decision_note="")
         "SELECT project_id, sender, target, subject, body FROM messages "
         "WHERE id = ? AND status = 'pending'", (message_id,)
     ).fetchone()
+    if row is not None:
+        require_boss_decider(conn, row["project_id"], decided_by)
     cur = conn.execute(
         """
         UPDATE messages SET status = ?, decided_at = ?, decided_by = ?, decision_note = ?
@@ -727,6 +746,7 @@ def update_status(conn, project_id, name, current_task=None) -> None:
 class BoardHandler(BaseHTTPRequestHandler):
     db_path: Path = DEFAULT_DB
     config: dict = {}
+    docs_root: Path = wb.default_docs_root()
 
     def log_message(self, fmt: str, *args: object) -> None:
         import sys
@@ -763,8 +783,13 @@ class BoardHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         if parsed.path == "/":
-            html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
-            self.send_text(html, content_type="text/html")
+            self.send_file(WEB_DIR / "index.html", "text/html; charset=utf-8")
+            return
+        if parsed.path == "/styles.css":
+            self.send_file(WEB_DIR / "styles.css", "text/css; charset=utf-8")
+            return
+        if parsed.path == "/app.js":
+            self.send_file(WEB_DIR / "app.js", "application/javascript; charset=utf-8")
             return
         if parsed.path.startswith("/artifacts/"):
             base = artifacts_dir(self.db_path)
@@ -798,7 +823,59 @@ class BoardHandler(BaseHTTPRequestHandler):
                 init_db(conn, self.config)
                 self.send_json(list_state(conn, project, agent=agent))
             return
+        if parsed.path == "/api/docs":
+            query = parse_qs(parsed.query)
+            limit = int(query.get("limit", ["100"])[0])
+            with connect(self.db_path) as conn:
+                init_db(conn, self.config)
+                docs = wb.list_docs(self.docs_root, conn, limit=limit)
+            self.send_json({"docs_root": str(self.docs_root), "docs": docs})
+            return
+        if parsed.path == "/api/docs/read":
+            query = parse_qs(parsed.query)
+            rel = unquote(query.get("path", [""])[0])
+            with connect(self.db_path) as conn:
+                init_db(conn, self.config)
+                self.send_json(wb.read_doc(self.docs_root, rel))
+            return
+        if parsed.path == "/api/discussions":
+            query = parse_qs(parsed.query)
+            project = self._resolve_project(query.get("project", [None])[0])
+            with connect(self.db_path) as conn:
+                init_db(conn, self.config)
+                self.send_json({
+                    "project": project,
+                    "discussions": wb.list_discussions(conn, project),
+                })
+            return
+        if parsed.path == "/api/role-items":
+            query = parse_qs(parsed.query)
+            project = self._resolve_project(query.get("project", [None])[0])
+            role = query.get("role", [""])[0]
+            unread = query.get("unread_only", ["true"])[0].lower() in {"1", "true", "yes"}
+            with connect(self.db_path) as conn:
+                init_db(conn, self.config)
+                self.send_json(wb.list_role_items(conn, project, role, unread_only=unread))
+            return
+        parts = parsed.path.strip("/").split("/")
+        if len(parts) == 3 and parts[:2] == ["api", "discussions"]:
+            discussion_id = int(parts[2])
+            with connect(self.db_path) as conn:
+                init_db(conn, self.config)
+                self.send_json(wb.get_discussion(conn, discussion_id))
+            return
         self.send_json({"error": "not found"}, status=404)
+
+    def send_file(self, path: Path, content_type: str) -> None:
+        if not path.is_file():
+            self.send_json({"error": "not found"}, status=404)
+            return
+        body = path.read_bytes()
+        self.send_response(200)
+        self.send_header("content-type", content_type)
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
@@ -852,13 +929,91 @@ class BoardHandler(BaseHTTPRequestHandler):
                     self.send_json(task)
                     return
 
+                if parsed.path == "/api/traces":
+                    payload = self.read_json()
+                    project = self._resolve_project(payload.get("project"))
+                    trace_id = wb.report_trace(
+                        conn, project,
+                        role=str(payload.get("role", "")).strip(),
+                        title=str(payload.get("title", "")).strip(),
+                        body=str(payload.get("body", "")),
+                        status=str(payload.get("status", "note")),
+                        source=str(payload.get("source", "http")),
+                        links=payload.get("links") or [],
+                        task_id=payload.get("task_id"),
+                    )
+                    self.send_json({"ok": True, "trace_id": trace_id})
+                    return
+
+                if parsed.path == "/api/reads":
+                    payload = self.read_json()
+                    project = self._resolve_project(payload.get("project"))
+                    wb.mark_read(
+                        conn, project,
+                        role=str(payload.get("role", "")).strip(),
+                        item_type=str(payload.get("item_type", "")).strip(),
+                        item_id=int(payload["item_id"]),
+                    )
+                    self.send_json({"ok": True})
+                    return
+
+                if parsed.path == "/api/docs":
+                    payload = self.read_json()
+                    out = wb.write_doc(
+                        self.docs_root, conn,
+                        rel=str(payload.get("path", "")).strip(),
+                        content=str(payload.get("content", "")),
+                        mode=str(payload.get("mode", "overwrite")),
+                        label=str(payload.get("label", "")),
+                        owner=str(payload.get("owner", "")),
+                    )
+                    self.send_json(out)
+                    return
+
+                if parsed.path == "/api/discussions":
+                    payload = self.read_json()
+                    project = self._resolve_project(payload.get("project"))
+                    did = wb.start_discussion(
+                        conn, project,
+                        title=str(payload.get("title", "")).strip(),
+                        owner=str(payload.get("owner", "you")),
+                        initial_note=str(payload.get("initial_note", "")),
+                    )
+                    self.send_json({"ok": True, "discussion_id": did, "project": project})
+                    return
+
+                parts = parsed.path.strip("/").split("/")
+                if len(parts) == 4 and parts[:2] == ["api", "discussions"]:
+                    discussion_id = int(parts[2])
+                    action = parts[3]
+                    payload = self.read_json()
+                    if action == "turns":
+                        turn_id = wb.add_discussion_turn(
+                            conn, discussion_id,
+                            speaker=str(payload.get("speaker", "")).strip(),
+                            body=str(payload.get("body", "")).strip(),
+                            role_name=str(payload.get("role", "")),
+                        )
+                        self.send_json({"ok": True, "turn_id": turn_id})
+                        return
+                    if action == "finalize":
+                        out = wb.finalize_discussion(
+                            conn, self.docs_root, discussion_id,
+                            conclusion=str(payload.get("conclusion", "")).strip(),
+                            doc_path=str(payload.get("doc_path", "")).strip(),
+                            append_to_doc=bool(payload.get("append_to_doc")),
+                        )
+                        self.send_json(out)
+                        return
+
                 parts = parsed.path.strip("/").split("/")
                 if len(parts) == 4 and parts[:2] == ["api", "tasks"]:
                     task_id = int(parts[2])
                     action = parts[3]
                     if action in {"approve", "reject"}:
                         decide_task(conn, task_id,
-                                    "approved" if action == "approve" else "rejected")
+                                    "approved" if action == "approve" else "rejected",
+                                    decided_by="you")
                         self.send_json({"ok": True})
                         return
                     if action == "result":
@@ -881,7 +1036,8 @@ class BoardHandler(BaseHTTPRequestHandler):
                     action = parts[3]
                     if action in {"approve", "reject"}:
                         decide_message(conn, message_id,
-                                       "approved" if action == "approve" else "rejected")
+                                       "approved" if action == "approve" else "rejected",
+                                       decided_by="you")
                         self.send_json({"ok": True})
                         return
                 if len(parts) == 4 and parts[:2] == ["api", "agents"]:
@@ -909,10 +1065,11 @@ def serve(db_path: Path, config: dict) -> None:
         init_db(conn, config)
     BoardHandler.db_path = db_path
     BoardHandler.config = config
+    BoardHandler.docs_root = wb.default_docs_root(config)
     host = config["room"]["host"]
     port = int(config["room"]["port"])
     server = ThreadingHTTPServer((host, port), BoardHandler)
-    print(f"{config['room']['name']} running at http://{host}:{port}")
+    print(f"Think 工作台 · {config['room']['name']} at http://{host}:{port}")
     print(f"Database: {db_path}")
     print(f"Projects: {', '.join(project_ids(config))}")
     try:
