@@ -26,7 +26,7 @@ sys.path.insert(0, str(ROOT))
 
 from core import room  # noqa: E402
 
-WORKBENCH = ROOT.parent / "workbench-mcp"
+WORKBENCH = Path(os.environ.get("WORKBENCH_MCP_ROOT", str(ROOT.parent / "workbench-mcp")))
 MCP_SERVER = WORKBENCH / "server.py"
 
 
