@@ -3,7 +3,7 @@
 Real full-circle on the NEW UI (agent-group HTTP, port from config).
 
 Boss: discussion + dispatch + approve review
-Agent: MCP transport (status) + HTTP workflow (trace + result)
+Agent: HTTP status + workflow (trace + result)
 Evidence: agent-group/evidence/<run-id>/
 """
 
@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
 import sys
 import tempfile
 import threading
@@ -26,10 +25,6 @@ sys.path.insert(0, str(ROOT))
 
 from core import room  # noqa: E402
 
-WORKBENCH = Path(os.environ.get("WORKBENCH_MCP_ROOT", str(ROOT.parent / "workbench-mcp")))
-MCP_SERVER = WORKBENCH / "server.py"
-
-
 def post(base: str, path: str, body: dict | None = None) -> dict:
     data = json.dumps(body or {}).encode("utf-8")
     req = urllib.request.Request(
@@ -43,25 +38,6 @@ def post(base: str, path: str, body: dict | None = None) -> dict:
 def get(base: str, path: str) -> dict:
     with urllib.request.urlopen(f"{base}{path}", timeout=20) as res:
         return json.loads(res.read().decode("utf-8"))
-
-
-def mcp_call(base: str, db_unused: Path, requests: list[dict]) -> list[dict]:
-    cmd = [sys.executable, str(MCP_SERVER), "--api-base", base]
-    body = "\n".join(json.dumps(r) for r in requests) + "\n"
-    proc = subprocess.run(cmd, input=body, text=True, capture_output=True, timeout=30)
-    if proc.returncode != 0:
-        raise RuntimeError(proc.stderr)
-    return [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
-
-
-def tool_req(i: int, name: str, args: dict) -> dict:
-    return {"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {"name": name, "arguments": args}}
-
-
-def parse_tool(resp: dict) -> dict:
-    if "error" in resp:
-        raise RuntimeError(resp["error"])
-    return json.loads(resp["result"]["content"][0]["text"])
 
 
 def main() -> None:
@@ -107,7 +83,7 @@ def main() -> None:
         })
         step("boss_discussion", d)
         post(base, f"/api/discussions/{d['discussion_id']}/finalize", {
-            "conclusion": "结论: agent-group 为唯一工作流;MCP 仅传消息。",
+            "conclusion": "结论: agent-group 为唯一工作流;workbench-mcp 默认退役。",
             "doc_path": "draft/workbench-decisions.md",
             "append_to_doc": True,
         })
@@ -124,24 +100,18 @@ def main() -> None:
         task_id = task["id"]
         step("boss_dispatch", task)
 
-        tools = mcp_call(base, db, [{"jsonrpc": "2.0", "id": 0, "method": "tools/list", "params": {}}])
-        names = {t["name"] for t in tools[0]["result"]["tools"]}
-        assert names == {"connect", "send", "inbox", "report_status"}, f"MCP tools mismatch: {names}"
-        step("mcp_tools", {"tools": sorted(names)})
+        status = post(base, "/api/agents/cursor/status", {
+            "project": "think-act",
+            "current_task": "真闭环任务执行中",
+        })
+        event = post(base, "/api/agents/cursor/event", {
+            "project": "think-act",
+            "type": "received",
+            "summary": "开始执行 run_full_circle",
+        })
+        step("http_report_status", {"status": status, "event": event})
 
-        # MCP transport: report_status (workbench-mcp v0.4; no list_projects)
-        mcp_out = mcp_call(base, db, [
-            tool_req(1, "report_status", {
-                "project": "think-act",
-                "role": "cursor",
-                "current_task": "真闭环任务执行中",
-                "event_type": "received",
-                "summary": "开始执行 run_full_circle",
-            }),
-        ])
-        step("mcp_report_status", parse_tool(mcp_out[0]))
-
-        # HTTP workflow (not MCP): trace + result + review
+        # HTTP workflow: trace + result + review
         post(base, "/api/traces", {
             "project": "think-act",
             "role": "cursor",
@@ -152,32 +122,30 @@ def main() -> None:
         step("http_trace", {"ok": True})
 
         res = post(base, f"/api/tasks/{task_id}/result", {
-            "verdict": "新 UI 真闭环:老板派活→MCP 报状态→HTTP 交结果卡,可在老板页验收。",
+            "verdict": "新 UI 真闭环:老板派活→HTTP 报状态→HTTP 交结果卡,可在老板页验收。",
             "test_status": "pass",
             "test_detail": "run_full_circle.py",
             "preview": f"{base}/",
             "verifier": "cursor",
         })
         step("http_result", res)
-
-        rev = post(base, "/api/messages", {
-            "project": "think-act",
-            "sender": "codex-pm",
-            "target": "you",
-            "kind": "action",
-            "subject": "结果请老板过目",
-            "body": "见结果验收 Tab",
-            "context": "type=result",
-            "status": "pending",
-        })
-        step("http_review", rev)
-
-        post(base, f"/api/messages/{rev['id']}/approve", {})
-        step("boss_approve_review", {"message_id": rev["id"]})
+        result_id = res["id"]
 
         state = get(base, "/api/state?project=think-act")
         assert state["results"], "expected result card"
+        card = state["results"][0]
+        assert card["review_status"] == "pending", card
+        assert card["test_status"] == "none", card
+        assert card["claimed_test_status"] == "pass", card
+        step("result_pending_gate", {"result_id": result_id})
+
+        post(base, f"/api/results/{result_id}/approve",
+             {"effective_test_status": "pass", "decided_by": "you"})
+        step("boss_approve_result", {"result_id": result_id})
+
+        state = get(base, "/api/state?project=think-act")
         assert state["results"][0]["test_status"] == "pass"
+        assert state["results"][0]["review_status"] == "approved"
         step("final_state", {"results": len(state["results"]), "pending": state["counts"]["pending"]})
 
         shot = evidence / "workbench.png"

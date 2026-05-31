@@ -82,6 +82,22 @@ def init_tables(conn: sqlite3.Connection) -> None:
 
         CREATE INDEX IF NOT EXISTS idx_workbench_discussions_project
         ON workbench_discussions(project_id, id DESC);
+
+        CREATE TABLE IF NOT EXISTS work_queue (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_id TEXT NOT NULL,
+            agent TEXT NOT NULL,
+            trigger TEXT NOT NULL,
+            ref_type TEXT NOT NULL DEFAULT '',
+            ref_id INTEGER,
+            summary TEXT NOT NULL DEFAULT '',
+            payload TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL,
+            delivered_at TEXT
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_work_queue_agent_pending
+        ON work_queue(project_id, agent, delivered_at, id);
         """
     )
     cols = [r["name"] for r in conn.execute("PRAGMA table_info(workbench_traces)")]
@@ -333,15 +349,17 @@ def list_role_items(conn, project_id: str, role: str, unread_only: bool = True, 
         traces.append(item)
 
     tasks = []
+    assignees = assignees_for_role(role)
+    placeholders = ",".join("?" * len(assignees))
     for row in conn.execute(
-        """
+        f"""
         SELECT t.id AS item_id, t.*
         FROM tasks t
-        WHERE t.project_id = ? AND t.assignee = ?
+        WHERE t.project_id = ? AND t.assignee IN ({placeholders})
           AND t.status IN ('auto', 'notify', 'awaiting', 'approved')
         ORDER BY t.id DESC LIMIT ?
         """,
-        (project_id, role, limit),
+        (project_id, *assignees, limit),
     ):
         item = dict(row) | {"item_type": "task"}
         if unread_only and not _is_unread(conn, project_id, role, "task", item["item_id"]):
@@ -381,3 +399,128 @@ def list_role_items(conn, project_id: str, role: str, unread_only: bool = True, 
         "reviews": reviews,
         "counts": {"traces": len(traces), "tasks": len(tasks), "reviews": len(reviews)},
     }
+
+
+# --------------------------------------------------------------------------- #
+# Work queue (runner wake — no LLM in agent-group)
+# --------------------------------------------------------------------------- #
+
+# Legacy DB rows may still use short names (codex / cursor) while config uses codex-fe / cursor-be.
+ASSIGNEE_ALIASES: dict[str, list[str]] = {
+    "codex-fe": ["codex-fe", "codex"],
+    "codex-pm": ["codex-pm", "cowork"],
+    "cursor-be": ["cursor-be", "cursor"],
+}
+
+
+def assignees_for_role(role: str) -> list[str]:
+    return ASSIGNEE_ALIASES.get(role, [role])
+
+
+def agents_for_wake(conn: sqlite3.Connection, project_id: str, target: str) -> list[str]:
+    """Resolve message target to worker agent names (never the human boss)."""
+    room = _room()
+    if target == "all":
+        rows = conn.execute(
+            "SELECT name FROM agents WHERE project_id = ? AND is_human = 0 ORDER BY name",
+            (project_id,),
+        )
+        return [r["name"] for r in rows]
+    row = conn.execute(
+        "SELECT is_human FROM agents WHERE project_id = ? AND name = ?",
+        (project_id, target),
+    ).fetchone()
+    if row and not row["is_human"]:
+        return [target]
+    return []
+
+
+def enqueue_wake(
+    conn: sqlite3.Connection,
+    project_id: str,
+    agent: str,
+    trigger: str,
+    ref_type: str,
+    ref_id: int | None,
+    summary: str,
+    payload: dict | None = None,
+    *,
+    commit: bool = True,
+) -> int:
+    room = _room()
+    room.ensure_agent(conn, project_id, agent)
+    cur = conn.execute(
+        """
+        INSERT INTO work_queue(project_id, agent, trigger, ref_type, ref_id, summary, payload, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            project_id,
+            agent,
+            trigger,
+            ref_type,
+            ref_id,
+            (summary or "")[:200],
+            json.dumps(payload or {}, ensure_ascii=False),
+            room.utc_now(),
+        ),
+    )
+    if commit:
+        conn.commit()
+    return int(cur.lastrowid)
+
+
+def pop_wake_job(conn: sqlite3.Connection, project_id: str, agent: str) -> dict | None:
+    room = _room()
+    conn.execute("BEGIN IMMEDIATE")
+    row = conn.execute(
+        """
+        SELECT * FROM work_queue
+        WHERE project_id = ? AND agent = ? AND delivered_at IS NULL
+        ORDER BY id ASC LIMIT 1
+        """,
+        (project_id, agent),
+    ).fetchone()
+    if row is None:
+        conn.commit()
+        return None
+    conn.execute(
+        "UPDATE work_queue SET delivered_at = ? WHERE id = ?",
+        (room.utc_now(), row["id"]),
+    )
+    conn.commit()
+    item = room.row_to_dict(row)
+    try:
+        item["payload"] = json.loads(item.get("payload") or "{}")
+    except (TypeError, ValueError):
+        item["payload"] = {}
+    return item
+
+
+def wait_wake(conn: sqlite3.Connection, project_id: str, agent: str, block_sec: int = 60) -> dict | None:
+    import time
+
+    block_sec = max(1, min(int(block_sec), 120))
+    deadline = time.time() + block_sec
+    while time.time() < deadline:
+        job = pop_wake_job(conn, project_id, agent)
+        if job:
+            return job
+        time.sleep(0.4)
+    return None
+
+
+def latest_open_task(conn: sqlite3.Connection, project_id: str, assignee: str) -> dict | None:
+    room = _room()
+    names = assignees_for_role(assignee)
+    placeholders = ",".join("?" * len(names))
+    row = conn.execute(
+        f"""
+        SELECT id, title, status, assignee FROM tasks
+        WHERE project_id = ? AND assignee IN ({placeholders})
+          AND status IN ('notify', 'approved', 'auto', 'awaiting')
+        ORDER BY id DESC LIMIT 1
+        """,
+        (project_id, *names),
+    ).fetchone()
+    return room.row_to_dict(row) if row else None

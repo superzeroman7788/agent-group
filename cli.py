@@ -135,7 +135,7 @@ def cmd_result(args: argparse.Namespace) -> None:
         test_detail=args.test_detail, preview=args.preview, diff=body_diff,
         verifier=args.verifier, images=images)
     extra = f"(附 {len(images)} 张图)" if images else ""
-    print(f"已提交任务 #{args.id} 的结果验证卡(#{result_id}){extra},任务标记完成")
+    print(f"已提交任务 #{args.id} 的结果验证卡(#{result_id}){extra},待老板在结果验收 Tab 裁决")
 
 
 def cmd_task(args: argparse.Namespace) -> None:

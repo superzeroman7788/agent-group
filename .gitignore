@@ -8,3 +8,5 @@ __pycache__/
 *.db
 board.db
 evidence/
+.playwright-cli/
+.agents/

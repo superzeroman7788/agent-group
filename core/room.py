@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import base64
 import json
+import mimetypes
 import sqlite3
 import uuid
 from datetime import datetime, timezone
@@ -29,6 +30,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
+from core import gate_bridge as gb
 from core import workbench as wb
 
 
@@ -81,6 +83,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = REPO_ROOT / "config" / "room.json"
 WEB_DIR = REPO_ROOT / "web"
 DEFAULT_DB = REPO_ROOT / ".data" / "agent-group.sqlite"
+THINK_SITE_ROOT = Path("/Users/bryan/think")
 
 EVENT_TYPES = ("awaiting", "sent", "received", "done", "blocked")
 
@@ -281,6 +284,32 @@ def init_db(conn: sqlite3.Connection, config: dict | None = None) -> None:
     )
     _ensure_column(conn, "messages", "images", "TEXT NOT NULL DEFAULT '[]'")
     _ensure_column(conn, "results", "images", "TEXT NOT NULL DEFAULT '[]'")
+    _ensure_column(conn, "results", "review_status", "TEXT NOT NULL DEFAULT 'pending'")
+    _ensure_column(conn, "results", "claimed_test_status", "TEXT NOT NULL DEFAULT 'none'")
+    _ensure_column(conn, "results", "decided_by", "TEXT NOT NULL DEFAULT ''")
+    _ensure_column(conn, "results", "decided_at", "TEXT")
+    _ensure_column(conn, "results", "gate_message_id", "INTEGER")
+    _ensure_column(conn, "results", "gate_delivery_id", "INTEGER")
+    _ensure_column(conn, "results", "gate_result_id", "INTEGER")
+    _ensure_column(conn, "results", "gate_target", "TEXT NOT NULL DEFAULT ''")
+    _ensure_column(conn, "results", "is_human_decision", "INTEGER NOT NULL DEFAULT 0")
+    conn.execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_results_gate_result
+        ON results(project_id, gate_result_id)
+        WHERE gate_result_id IS NOT NULL
+        """
+    )
+    # One-time backfill: legacy rows had effective test_status but no claimed_* / review_*.
+    conn.execute(
+        """
+        UPDATE results SET review_status = 'approved',
+               claimed_test_status = test_status
+        WHERE review_status = 'pending' AND decided_at IS NULL
+          AND claimed_test_status = 'none' AND test_status IN ('pass', 'fail')
+          AND created_at < '2026-06-01'
+        """
+    )
     if config is not None:
         sync_config(conn, config)
     wb.init_tables(conn)
@@ -465,6 +494,12 @@ def assign_task(conn, project_id, title, assignee, action_class, by="") -> dict:
                        level, status, reason, commit=False)
     if level in ("auto", "notify"):
         record_event(conn, project_id, assignee, "received", title, None, commit=False)
+    if status in ("auto", "notify"):
+        wb.enqueue_wake(
+            conn, project_id, assignee, "task_assigned", "task", task_id, title,
+            {"title": title, "action_class": action_class, "level": level, "by": by},
+            commit=False,
+        )
     conn.commit()
     return {"id": task_id, "title": title, "assignee": assignee,
             "action_class": action_class, "level": level, "status": status, "reason": reason}
@@ -517,6 +552,12 @@ def decide_task(conn, task_id, status, decided_by="you") -> None:
     if row is not None and status == "approved":
         record_event(conn, row["project_id"], row["assignee"], "received",
                      row["title"], None, commit=False)
+        wb.enqueue_wake(
+            conn, row["project_id"], row["assignee"], "task_approved", "task", task_id,
+            row["title"],
+            {"title": row["title"]},
+            commit=False,
+        )
     conn.commit()
 
 
@@ -525,38 +566,264 @@ def decide_task(conn, task_id, status, decided_by="you") -> None:
 # --------------------------------------------------------------------------- #
 
 TEST_STATUSES = ("pass", "fail", "none")
+RESULT_REVIEW_STATUSES = ("pending", "approved", "rejected")
 
 
 def add_result(conn, task_id, verdict, test_status="none", test_detail="",
-               preview="", diff="", verifier="", images=None) -> int:
+               preview="", diff="", verifier="", images=None,
+               *, boss_decided: bool = False) -> int:
+    """Agent submit → pending claim; effective pass/fail only after boss_decide_result."""
     if test_status not in TEST_STATUSES:
         raise ValueError(f"test status must be one of {TEST_STATUSES}")
     task = conn.execute(
-        "SELECT project_id, assignee, title FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        "SELECT project_id, assignee, title, status FROM tasks WHERE id = ?", (task_id,)
+    ).fetchone()
     if task is None:
         raise ValueError(f"task {task_id} does not exist")
+    claimed = test_status
+    if boss_decided:
+        review_status = "approved"
+        effective = test_status
+        decided_by = verifier or "you"
+        decided_at = utc_now()
+    else:
+        review_status = "pending"
+        effective = "none"
+        decided_by = ""
+        decided_at = None
     cur = conn.execute(
         """
         INSERT INTO results(project_id, task_id, verdict, test_status, test_detail,
-                            preview, diff, verifier, images, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            preview, diff, verifier, images, created_at,
+                            review_status, claimed_test_status, decided_by, decided_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
-        (task["project_id"], task_id, verdict, test_status, test_detail,
-         preview, diff, verifier, json.dumps(images or []), utc_now()))
-    # Completing a task -> mark done + show "完成" on the assignee's lane.
-    conn.execute("UPDATE tasks SET status = 'done', decided_at = ? WHERE id = ?",
-                 (utc_now(), task_id))
-    record_event(conn, task["project_id"], task["assignee"], "done", task["title"],
-                 None, commit=False)
+        (task["project_id"], task_id, verdict, effective, test_detail,
+         preview, diff, verifier, json.dumps(images or []), utc_now(),
+         review_status, claimed, decided_by, decided_at))
+    result_id = int(cur.lastrowid)
+    if boss_decided:
+        _finish_task_after_result(conn, task, commit=False)
     conn.commit()
-    return int(cur.lastrowid)
+    return result_id
+
+
+def _finish_task_after_result(conn, task, commit: bool = True) -> None:
+    conn.execute(
+        "UPDATE tasks SET status = 'done', decided_at = ? WHERE id = ?",
+        (utc_now(), task["id"]),
+    )
+    record_event(
+        conn, task["project_id"], task["assignee"], "done", task["title"],
+        None, commit=False,
+    )
+    if commit:
+        conn.commit()
+
+
+def _resolve_bridge_task_id(
+    conn: sqlite3.Connection, project_id: str, assignee: str, task_id: int | None
+) -> int:
+    if task_id is not None:
+        row = conn.execute(
+            "SELECT id FROM tasks WHERE id = ? AND project_id = ?", (task_id, project_id)
+        ).fetchone()
+        if row:
+            return int(row["id"])
+    open_task = wb.latest_open_task(conn, project_id, assignee)
+    if open_task:
+        return int(open_task["id"])
+    return int(
+        assign_task(
+            conn, project_id, "闸门投递验收", assignee, "test", by="gate-bridge"
+        )["id"]
+    )
+
+
+def ingest_agent_room_raw_output(conn: sqlite3.Connection, event: dict, project_id: str) -> dict:
+    """Legacy agent-room webhook shape → gate-result ingest (idempotent on delivery_id)."""
+    raw = str(event.get("raw_output", ""))
+    delivery_id = int(event["delivery_id"])
+    message_id = int(event["message_id"])
+    worker = str(event.get("worker", "")).strip()
+    summary = gb.summarize_raw_output(raw, {"id": message_id, "subject": event.get("subject", "")})
+    payload = {
+        "project_id": project_id,
+        "gate_message_id": message_id,
+        "gate_delivery_id": delivery_id,
+        "gate_result_id": delivery_id,
+        "worker_agent": worker,
+        "target": summary["target"],
+        "plain_language": summary["plain_language"],
+        "worker_reported_status": summary["worker_reported_status"],
+        "preview": summary["preview"],
+        "raw_output": raw[:20000],
+    }
+    return ingest_bridge_gate_result(conn, payload)
+
+
+def ingest_bridge_gate_result(conn: sqlite3.Connection, payload: dict) -> dict:
+    """Idempotent ingest from agent-room raw-output / bridge webhook (MERGE_PLAN §2.3)."""
+    project_id = str(payload.get("project_id") or default_project_id(load_config())).strip()
+    if not project_id:
+        raise ValueError("project_id is required")
+    gate_result_id = int(payload["gate_result_id"])
+    existing = conn.execute(
+        "SELECT id FROM results WHERE project_id = ? AND gate_result_id = ?",
+        (project_id, gate_result_id),
+    ).fetchone()
+    if existing:
+        conn.commit()
+        return {"id": int(existing["id"]), "created": False, "project_id": project_id}
+
+    assignee = gb.group_assignee(
+        str(payload.get("worker_agent", "")).strip(),
+        str(payload.get("assignee", "")).strip() or None,
+    )
+    ensure_agent(conn, project_id, assignee)
+    task_id = _resolve_bridge_task_id(
+        conn, project_id, assignee, payload.get("task_id")
+    )
+    claimed = gb.normalize_claimed_status(str(payload.get("worker_reported_status", "")))
+    verdict = str(payload.get("plain_language", "")).strip()
+    preview = str(payload.get("preview", "")).strip()
+    diff = str(payload.get("raw_output", ""))[:8000]
+    gate_target = str(payload.get("target", "")).strip()
+    now = utc_now()
+    cur = conn.execute(
+        """
+        INSERT INTO results(
+            project_id, task_id, verdict, test_status, test_detail,
+            preview, diff, verifier, images, created_at,
+            review_status, claimed_test_status, decided_by, decided_at,
+            gate_message_id, gate_delivery_id, gate_result_id, gate_target,
+            is_human_decision
+        ) VALUES (?, ?, ?, 'none', '', ?, ?, ?, '[]', ?,
+                  'pending', ?, '', NULL, ?, ?, ?, ?, 0)
+        """,
+        (
+            project_id,
+            task_id,
+            verdict,
+            preview,
+            diff,
+            assignee,
+            now,
+            claimed,
+            payload.get("gate_message_id"),
+            payload.get("gate_delivery_id"),
+            gate_result_id,
+            gate_target,
+        ),
+    )
+    conn.commit()
+    return {"id": int(cur.lastrowid), "created": True, "project_id": project_id}
+
+
+def list_boss_state(conn: sqlite3.Connection, project_id: str) -> dict:
+    """Boss UI: agent-room gate + local strategy tasks + local results (no local hard-gate messages)."""
+    gate_error = None
+    gate_pending: list[dict] = []
+    gate_approved: list[dict] = []
+    gate_rejected: list[dict] = []
+    gate_delivery_counts: dict = {}
+    try:
+        raw = gb.fetch_state()
+        gate_pending = raw.get("pending") or []
+        gate_approved = raw.get("approved") or []
+        gate_rejected = raw.get("rejected") or []
+        gate_delivery_counts = raw.get("delivery_counts") or {}
+    except RuntimeError as exc:
+        gate_error = str(exc)
+
+    all_tasks = list_tasks(conn, project_id)
+    awaiting_tasks = [t for t in all_tasks if t["status"] == "awaiting"]
+    results = list_results(conn, project_id)
+    return {
+        "project_id": project_id,
+        "gate_pending": gate_pending,
+        "gate_approved": gate_approved,
+        "gate_rejected": gate_rejected,
+        "gate_delivery_counts": gate_delivery_counts,
+        "gate_error": gate_error,
+        "gate_url": gb.GATE_URL,
+        "awaiting_tasks": awaiting_tasks,
+        "results": results,
+    }
+
+
+def decide_result(conn, result_id, status, decided_by="you",
+                  effective_test_status: str | None = None) -> None:
+    if status not in {"approved", "rejected"}:
+        raise ValueError("status must be approved or rejected")
+    row = conn.execute(
+        """
+        SELECT r.*, t.assignee, t.title AS task_title, t.status AS task_status
+        FROM results r JOIN tasks t ON t.id = r.task_id
+        WHERE r.id = ?
+        """,
+        (result_id,),
+    ).fetchone()
+    if row is None:
+        raise ValueError(f"result {result_id} does not exist")
+    if row["review_status"] != "pending":
+        raise ValueError(f"result {result_id} is not pending (got {row['review_status']})")
+    require_boss_decider(conn, row["project_id"], decided_by)
+    now = utc_now()
+    if status == "approved":
+        eff = effective_test_status or row["claimed_test_status"] or "none"
+        if eff not in TEST_STATUSES:
+            raise ValueError(f"effective test status must be one of {TEST_STATUSES}")
+        conn.execute(
+            """
+            UPDATE results SET review_status = 'approved', test_status = ?,
+                   decided_by = ?, decided_at = ?, is_human_decision = 1
+            WHERE id = ?
+            """,
+            (eff, decided_by, now, result_id),
+        )
+        task = {
+            "id": row["task_id"],
+            "project_id": row["project_id"],
+            "assignee": row["assignee"],
+            "title": row["task_title"],
+        }
+        _finish_task_after_result(conn, task, commit=False)
+        if row["gate_result_id"]:
+            try:
+                gb.mirror_result_verdict(int(row["gate_result_id"]), eff, decided_by)
+            except RuntimeError:
+                pass
+    else:
+        conn.execute(
+            """
+            UPDATE results SET review_status = 'rejected', test_status = 'fail',
+                   decided_by = ?, decided_at = ?, is_human_decision = 1
+            WHERE id = ?
+            """,
+            (decided_by, now, result_id),
+        )
+        if row["gate_result_id"]:
+            try:
+                gb.mirror_result_verdict(int(row["gate_result_id"]), "fail", decided_by)
+            except RuntimeError:
+                pass
+        wb.enqueue_wake(
+            conn, row["project_id"], row["assignee"], "result_rejected", "result", result_id,
+            row["task_title"] or f"task #{row['task_id']}",
+            {"task_id": row["task_id"], "verdict": row["verdict"]},
+            commit=False,
+        )
+    conn.commit()
 
 
 def list_results(conn, project_id, limit=50) -> list[dict]:
     """Latest result per task, with the task's title/assignee/level for the card."""
     rows = conn.execute(
         """
-        SELECT r.*, t.title AS task_title, t.assignee AS assignee,
+        SELECT r.*,
+               COALESCE(NULLIF(r.gate_target, ''), t.title) AS task_title,
+               t.assignee AS assignee,
                t.action_class AS action_class, t.level AS level, t.goal_id AS goal_id
         FROM results r
         JOIN tasks t ON t.id = r.task_id
@@ -806,6 +1073,20 @@ class BoardHandler(BaseHTTPRequestHandler):
             else:
                 self.send_json({"error": "not found"}, status=404)
             return
+        if parsed.path.startswith("/sites/think/"):
+            rel = unquote(parsed.path[len("/sites/think/"):])
+            try:
+                fpath = (THINK_SITE_ROOT / rel).resolve()
+                fpath.relative_to(THINK_SITE_ROOT.resolve())
+            except ValueError:
+                self.send_json({"error": "not found"}, status=404)
+                return
+            if fpath.is_file():
+                ctype = mimetypes.guess_type(str(fpath))[0] or "application/octet-stream"
+                self.send_file(fpath, ctype)
+            else:
+                self.send_json({"error": "not found"}, status=404)
+            return
         if parsed.path == "/api/config":
             self.send_json({"room": self.config.get("room", {})})
             return
@@ -822,6 +1103,21 @@ class BoardHandler(BaseHTTPRequestHandler):
             with connect(self.db_path) as conn:
                 init_db(conn, self.config)
                 self.send_json(list_state(conn, project, agent=agent))
+            return
+        if parsed.path == "/api/boss/state":
+            query = parse_qs(parsed.query)
+            project = self._resolve_project(query.get("project", [None])[0])
+            with connect(self.db_path) as conn:
+                init_db(conn, self.config)
+                self.send_json(list_boss_state(conn, project))
+            return
+        if parsed.path == "/api/gate/state":
+            try:
+                query = parse_qs(parsed.query)
+                agent = query.get("agent", [None])[0]
+                self.send_json(gb.fetch_state(agent=agent))
+            except RuntimeError as exc:
+                self.send_json({"error": str(exc)}, status=503)
             return
         if parsed.path == "/api/docs":
             query = parse_qs(parsed.query)
@@ -858,6 +1154,16 @@ class BoardHandler(BaseHTTPRequestHandler):
                 self.send_json(wb.list_role_items(conn, project, role, unread_only=unread))
             return
         parts = parsed.path.strip("/").split("/")
+        if len(parts) == 4 and parts[:2] == ["api", "agents"] and parts[3] == "wake":
+            query = parse_qs(parsed.query)
+            project = self._resolve_project(query.get("project", [None])[0])
+            agent = parts[2]
+            block = int(query.get("block", ["60"])[0])
+            with connect(self.db_path) as conn:
+                init_db(conn, self.config)
+                job = wb.wait_wake(conn, project, agent, block)
+            self.send_json({"ok": True, "job": job})
+            return
         if len(parts) == 3 and parts[:2] == ["api", "discussions"]:
             discussion_id = int(parts[2])
             with connect(self.db_path) as conn:
@@ -1007,6 +1313,19 @@ class BoardHandler(BaseHTTPRequestHandler):
                         return
 
                 parts = parsed.path.strip("/").split("/")
+                if len(parts) == 4 and parts[:2] == ["api", "results"]:
+                    result_id = int(parts[2])
+                    action = parts[3]
+                    if action in {"approve", "reject"}:
+                        payload = self.read_json() if action == "approve" else {}
+                        decide_result(
+                            conn, result_id,
+                            "approved" if action == "approve" else "rejected",
+                            decided_by=str(payload.get("decided_by", "you")),
+                            effective_test_status=payload.get("effective_test_status"),
+                        )
+                        self.send_json({"ok": True})
+                        return
                 if len(parts) == 4 and parts[:2] == ["api", "tasks"]:
                     task_id = int(parts[2])
                     action = parts[3]
@@ -1031,14 +1350,71 @@ class BoardHandler(BaseHTTPRequestHandler):
                         )
                         self.send_json({"id": result_id})
                         return
+                if parsed.path == "/api/gate/messages":
+                    payload = self.read_json()
+                    target = str(payload.get("target", "")).strip()
+                    body = str(payload.get("body", "")).strip()
+                    if not target:
+                        self.send_json({"error": "target is required"}, status=400)
+                        return
+                    if not body:
+                        self.send_json({"error": "body is required"}, status=400)
+                        return
+                    try:
+                        out = gb.send_pending_message(
+                            str(payload.get("sender", "you")),
+                            target,
+                            body,
+                            subject=str(payload.get("subject", "")),
+                            kind=str(payload.get("kind", "task")),
+                        )
+                    except RuntimeError as exc:
+                        self.send_json({"error": str(exc)}, status=503)
+                        return
+                    self.send_json({"ok": True, **out})
+                    return
+                if parsed.path == "/api/bridge/gate-result":
+                    payload = self.read_json()
+                    if (
+                        "raw_output" in payload
+                        and "delivery_id" in payload
+                        and "gate_result_id" not in payload
+                    ):
+                        project = self._resolve_project(payload.get("project_id"))
+                        out = ingest_agent_room_raw_output(conn, payload, project)
+                    else:
+                        out = ingest_bridge_gate_result(conn, payload)
+                    self.send_json({"ok": True, **out})
+                    return
+                if parsed.path == "/api/agent-room/raw-output":
+                    payload = self.read_json()
+                    project = self._resolve_project(payload.get("project_id"))
+                    out = ingest_agent_room_raw_output(conn, payload, project)
+                    self.send_json({"ok": True, **out})
+                    return
+                if len(parts) == 5 and parts[:3] == ["api", "gate", "messages"]:
+                    message_id = int(parts[3])
+                    action = parts[4]
+                    if action in {"approve", "reject"}:
+                        if action == "approve":
+                            gb.approve_message(message_id)
+                        else:
+                            gb.reject_message(message_id)
+                        self.send_json({"ok": True, "proxied": True, "gate_message_id": message_id})
+                        return
                 if len(parts) == 4 and parts[:2] == ["api", "messages"]:
                     message_id = int(parts[2])
                     action = parts[3]
                     if action in {"approve", "reject"}:
-                        decide_message(conn, message_id,
-                                       "approved" if action == "approve" else "rejected",
-                                       decided_by="you")
-                        self.send_json({"ok": True})
+                        self.send_json(
+                            {
+                                "error": (
+                                    "hard gate messages live in agent-room; "
+                                    "use POST /api/gate/messages/{id}/approve|reject"
+                                ),
+                            },
+                            status=410,
+                        )
                         return
                 if len(parts) == 4 and parts[:2] == ["api", "agents"]:
                     name = parts[2]

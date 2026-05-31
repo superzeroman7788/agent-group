@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Gate + architecture: MCP transport only; workflow via HTTP; boss-only approve."""
+"""Retired MCP proof: default path is HTTP + agent-room gate, not workbench-mcp."""
 
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -29,12 +30,27 @@ def post(base: str, path: str, body: dict | None = None) -> dict:
 
 def mcp(base: str, req: dict) -> dict:
     cmd = [sys.executable, str(SERVER), "--api-base", base]
-    proc = subprocess.run(cmd, input=json.dumps(req) + "\n", text=True, capture_output=True, timeout=15)
+    env = os.environ.copy()
+    env["WORKBENCH_MCP_ENABLE_LEGACY"] = "1"
+    proc = subprocess.run(cmd, input=json.dumps(req) + "\n", text=True, capture_output=True, timeout=15, env=env)
     out = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()][0]
     return out
 
 
+def assert_workbench_mcp_retired_by_default() -> None:
+    proc = subprocess.run(
+        [sys.executable, str(SERVER), "--api-base", "http://127.0.0.1:1"],
+        input='{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}\n',
+        text=True,
+        capture_output=True,
+        timeout=15,
+    )
+    assert proc.returncode == 78, proc
+    assert "retired from the default agent path" in proc.stderr
+
+
 def main() -> None:
+    assert_workbench_mcp_retired_by_default()
     import tempfile
     with tempfile.TemporaryDirectory() as td:
         db = Path(td) / "g.sqlite"

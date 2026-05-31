@@ -7,19 +7,20 @@
   },
   "human": {
     "name": "you",
-    "role": "老板 / 批准闸门",
+    "role": "老板 / 拍板",
     "color": "#2f3b4a"
   },
   "projects": [
     {
       "id": "think-act",
       "name": "Think & Act",
-      "coordinator": "cowork",
+      "coordinator": "codex-pm",
       "director": "dormant",
       "agents": [
-        { "name": "cursor", "role": "后端:实现、接口与数据(在 Cursor 里)", "color": "#2f6f9f", "cost": "expensive" },
-        { "name": "codex",  "role": "前端:界面与交互(在 Codex 里)", "color": "#2f8a86", "cost": "cheap" },
-        { "name": "cowork", "role": "协调者(Claude):写任务书、分派、给结论,都走看板", "color": "#515f8a", "cost": "expensive" }
+        { "name": "codex-pm", "role": "项目管家:拆任务、收结论", "color": "#515f8a", "cost": "expensive" },
+        { "name": "codex-fe", "role": "前端同事:页面与交互", "color": "#2f8a86", "cost": "cheap" },
+        { "name": "cursor-be", "role": "后端同事:数据与支撑", "color": "#2f6f9f", "cost": "expensive" },
+        { "name": "codex-qa", "role": "Codex 质检:临时测试自动同步", "color": "#8a5a2f", "cost": "cheap" }
       ]
     },
     {
