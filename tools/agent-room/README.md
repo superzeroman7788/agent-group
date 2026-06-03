@@ -98,8 +98,19 @@ Current role policy:
       "handler_profile": "adapter-only"
     },
     "hermes-worker": {
-      "runner": "disabled",
-      "handler_profile": "adapter-only"
+      "runner": "hermes_cli",
+      "handler_profile": "reviewer",
+      "workspace": "/Users/bryan/think",
+      "sandbox": "read-only",
+      "executable": "/Users/bryan/.local/bin/hermes",
+      "profile_name": "productmanager"
+    },
+    "kimi-worker": {
+      "runner": "kimi_cli",
+      "handler_profile": "reviewer",
+      "workspace": "/Users/bryan/think",
+      "sandbox": "read-only",
+      "executable": "/Users/bryan/.local/bin/kimi"
     },
     "pi-worker": {
       "runner": "disabled",
@@ -114,6 +125,8 @@ Supported runner adapters are:
 - `claude_code`: local `claude -p` headless Claude Code runner. Claude Code hooks are the strongest candidate for non-bypassable PM/watcher callbacks into Agent Room.
 - `codex_exec`: local `codex exec --json` through the hardened Codex handler.
 - `cursor_cli`: local `cursor-agent` headless CLI, when installed and chosen by config. Optional `chat_id` resumes a fixed Cursor chat for continuity.
+- `hermes_cli`: local `hermes chat -q --quiet` headless CLI, with an optional static `profile_name`.
+- `kimi_cli`: local `kimi --quiet -p` headless CLI, with optional static `model`, `agent`, and `session_id`.
 - `cursor_cloud`: static Cursor Cloud Agents API endpoint, with token read from a server env var.
 - `openclaw_webhook`: static OpenClaw gateway/webhook endpoint.
 - `hermes_webhook`: static Hermes gateway/webhook endpoint.

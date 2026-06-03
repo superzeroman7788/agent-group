@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from pathlib import Path
 from typing import Any
 
 DOC_LABELS = ("老板结论", "需复核", "同步中", "只追加", "自动留存")
+DOC_EXTS = (".md", ".txt", ".json", ".csv", ".yaml", ".yml")
+DOC_SKIP_PARTS = {".git", ".gradle", ".idea", ".venv", "node_modules", "build", ".next", "dist"}
 
 
 def _room():
@@ -116,8 +119,8 @@ def _safe_dir(docs_root: Path, rel: str = "") -> Path:
 
 def _safe_file(docs_root: Path, rel: str, must_exist: bool = True) -> Path:
     path = _safe_dir(docs_root, rel)
-    if not str(path).endswith((".md", ".txt")):
-        raise ValueError("only .md and .txt allowed")
+    if path.suffix.lower() not in DOC_EXTS:
+        raise ValueError("only text documents are allowed")
     if must_exist and not path.is_file():
         raise ValueError(f"file not found: {rel}")
     return path
@@ -136,13 +139,21 @@ def list_docs(docs_root: Path, conn: sqlite3.Connection, limit: int = 100) -> li
     }
     docs = []
     root = _safe_dir(docs_root)
-    for path in sorted(root.rglob("*.md")):
-        if len(docs) >= limit:
-            break
+    candidates = []
+    for path in root.rglob("*"):
+        if not path.is_file() or path.suffix.lower() not in DOC_EXTS:
+            continue
         if any(p.startswith(".") for p in path.relative_to(root).parts):
             continue
+        if any(part in DOC_SKIP_PARTS for part in path.relative_to(root).parts):
+            continue
+        candidates.append(path)
+    candidates.sort(key=lambda p: (0 if "uploads" in p.relative_to(root).parts else 1, str(p.relative_to(root))))
+    for path in candidates[:limit]:
         rel = str(path.relative_to(root))
         meta = labels.get(rel, {})
+        if meta.get("label") == "__hidden__":
+            continue
         label = meta.get("label")
         if not label and rel in finalized:
             label = "老板结论"
@@ -165,6 +176,20 @@ def read_doc(docs_root: Path, rel: str) -> dict:
     return {"path": rel, "content": path.read_text(encoding="utf-8")}
 
 
+def delete_doc(docs_root: Path, conn: sqlite3.Connection, rel: str) -> dict:
+    _safe_file(docs_root, rel)
+    conn.execute(
+        """
+        INSERT INTO workbench_doc_labels(path, label, owner, updated_at)
+        VALUES (?, '__hidden__', '', ?)
+        ON CONFLICT(path) DO UPDATE SET label='__hidden__', owner='', updated_at=excluded.updated_at
+        """,
+        (rel, _room().utc_now()),
+    )
+    conn.commit()
+    return {"ok": True, "path": rel, "hidden": True}
+
+
 def write_doc(docs_root: Path, conn: sqlite3.Connection, rel: str, content: str, mode: str = "overwrite",
               label: str = "", owner: str = "") -> dict:
     path = _safe_file(docs_root, rel, must_exist=False)
@@ -185,6 +210,37 @@ def write_doc(docs_root: Path, conn: sqlite3.Connection, rel: str, content: str,
         )
         conn.commit()
     return {"ok": True, "path": rel, "mode": mode, "bytes": path.stat().st_size}
+
+
+def _upload_name(name: str) -> str:
+    raw = Path(name or "document.txt").name
+    stem = re.sub(r"[^A-Za-z0-9._\-\u4e00-\u9fff]+", "-", Path(raw).stem).strip("-._")
+    ext = Path(raw).suffix.lower()
+    if ext not in DOC_EXTS:
+        ext = ".txt"
+    return f"{stem or 'document'}{ext}"
+
+
+def upload_docs(docs_root: Path, conn: sqlite3.Connection, files: list[dict],
+                label: str = "同步中", owner: str = "老板") -> dict:
+    saved = []
+    if not files:
+        raise ValueError("请选择要上传的文件")
+    for item in files:
+        if not isinstance(item, dict):
+            continue
+        name = _upload_name(str(item.get("name") or "document.txt"))
+        content = str(item.get("text") or "")
+        rel = f"docs/uploads/{name}"
+        candidate = rel
+        index = 2
+        while _safe_file(docs_root, candidate, must_exist=False).exists():
+            p = Path(rel)
+            candidate = f"{p.parent}/{p.stem}-{index}{p.suffix}"
+            index += 1
+        out = write_doc(docs_root, conn, candidate, content, mode="overwrite", label=label, owner=owner)
+        saved.append(out)
+    return {"ok": True, "saved": saved}
 
 
 def start_discussion(conn, project_id: str, title: str, owner: str = "you", initial_note: str = "") -> int:

@@ -5,6 +5,11 @@
 <dict>
   <key>Label</key>
   <string>com.bryan.agent-group</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>AGENT_ROOM_URL</key>
+    <string>http://127.0.0.1:8776</string>
+  </dict>
   <key>ProgramArguments</key>
   <array>
     <string>/opt/homebrew/Caskroom/miniforge/base/bin/python3</string>
@@ -18,8 +23,8 @@
   <key>KeepAlive</key>
   <true/>
   <key>StandardOutPath</key>
-  <string>/tmp/agent-group-8766.log</string>
+  <string>/tmp/agent-group-8776.log</string>
   <key>StandardErrorPath</key>
-  <string>/tmp/agent-group-8766.err.log</string>
+  <string>/tmp/agent-group-8776.err.log</string>
 </dict>
 </plist>

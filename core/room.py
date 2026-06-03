@@ -23,12 +23,16 @@ from __future__ import annotations
 import base64
 import json
 import mimetypes
+import os
 import sqlite3
+import subprocess
 import uuid
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib import error as urlerror
 from urllib.parse import parse_qs, unquote, urlparse
+from urllib import request as urlrequest
 
 from core import gate_bridge as gb
 from core import workbench as wb
@@ -39,6 +43,9 @@ IMAGE_MIME = {
     ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
     ".gif": "image/gif", ".webp": "image/webp", ".svg": "image/svg+xml",
 }
+MAX_TASK_FILE_BYTES = 200_000
+MAX_TASK_FILES = 5
+DEFAULT_DECISION_TIMEOUT_SECONDS = 300
 
 
 def artifacts_dir(db_path) -> Path:
@@ -77,6 +84,321 @@ def save_uploaded(db_path, items) -> list[str]:
             continue
         out.append(save_artifact_bytes(db_path, raw, (it or {}).get("name", "img.png")))
     return out
+
+
+def read_task_file(path_text: str) -> tuple[str, str]:
+    path = Path(path_text).expanduser()
+    if not path.is_absolute():
+        path = (Path.cwd() / path).resolve()
+    else:
+        path = path.resolve()
+    if not path.is_file():
+        raise ValueError(f"本地文件不存在: {path}")
+    size = path.stat().st_size
+    if size > MAX_TASK_FILE_BYTES:
+        raise ValueError(f"本地文件太大: {path} ({size} bytes, limit {MAX_TASK_FILE_BYTES})")
+    data = path.read_bytes()
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        text = data.decode("utf-8", errors="replace")
+    return str(path), text
+
+
+def append_local_files_to_body(body: str, file_paths: list[str]) -> str:
+    paths = [str(p).strip() for p in file_paths if str(p).strip()]
+    if not paths:
+        return body
+    if len(paths) > MAX_TASK_FILES:
+        raise ValueError(f"一次最多读取 {MAX_TASK_FILES} 个本地文件")
+    sections = ["", "", "## 老板附加的本地文件", ""]
+    for path_text in paths:
+        path, text = read_task_file(path_text)
+        sections.append(f"### {path}")
+        sections.append("```text")
+        sections.append(text)
+        sections.append("```")
+        sections.append("")
+    return body.rstrip() + "\n".join(sections)
+
+
+def append_uploaded_files_to_body(body: str, files: list[dict]) -> str:
+    files = [item for item in files if isinstance(item, dict)]
+    if not files:
+        return body
+    if len(files) > MAX_TASK_FILES:
+        raise ValueError(f"一次最多选择 {MAX_TASK_FILES} 个本地文件")
+    sections = ["", "", "## 老板选择的本地文件", ""]
+    for item in files:
+        name = str(item.get("name") or "未命名文件").strip()
+        text = str(item.get("text") or "")
+        if len(text.encode("utf-8")) > MAX_TASK_FILE_BYTES:
+            raise ValueError(f"本地文件太大: {name} (limit {MAX_TASK_FILE_BYTES} bytes)")
+        sections.append(f"### {name}")
+        sections.append("```text")
+        sections.append(text)
+        sections.append("```")
+        sections.append("")
+    return body.rstrip() + "\n".join(sections)
+
+
+def _compact_text(value: str, limit: int = 12000) -> str:
+    text = str(value or "").strip()
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _extract_json_object(text: str) -> dict:
+    text = str(text or "").strip()
+    if not text:
+        raise ValueError("LLM 没有返回内容")
+    try:
+        value = json.loads(text)
+        if isinstance(value, dict):
+            return value
+    except json.JSONDecodeError:
+        pass
+    start = text.find("{")
+    end = text.rfind("}")
+    if start >= 0 and end > start:
+        value = json.loads(text[start : end + 1])
+        if isinstance(value, dict):
+            return value
+    raise ValueError("LLM 返回不是可解析的 JSON")
+
+
+def _safe_llm_env() -> dict[str, str]:
+    env = {}
+    for key in ("HOME", "PATH", "USER", "LOGNAME", "SHELL", "TERM", "TMPDIR", "LANG", "LC_ALL"):
+        if key in os.environ:
+            env[key] = os.environ[key]
+    return env
+
+
+def _openai_chat(config: dict, prompt: str, timeout: int) -> str:
+    api_key_env = str(config.get("api_key_env") or "OPENAI_API_KEY").strip()
+    api_key = os.environ.get(api_key_env, "").strip()
+    if not api_key:
+        raise ValueError(f"OpenAI 挑战者缺少环境变量 {api_key_env}")
+    base_url = str(config.get("base_url") or "https://api.openai.com/v1").rstrip("/")
+    model = str(config.get("model") or "gpt-4.1-mini").strip()
+    payload = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": "You are a strict structured reviewer. Return only the requested JSON."},
+            {"role": "user", "content": prompt},
+        ],
+        "temperature": float(config.get("temperature", 0.2)),
+    }
+    req = urlrequest.Request(
+        f"{base_url}/chat/completions",
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={
+            "content-type": "application/json",
+            "authorization": f"Bearer {api_key}",
+        },
+        method="POST",
+    )
+    try:
+        with urlrequest.urlopen(req, timeout=timeout) as response:
+            data = json.loads(response.read().decode("utf-8", errors="replace"))
+    except urlerror.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        raise ValueError(f"OpenAI 挑战者请求失败: HTTP {exc.code} {detail[:800]}") from exc
+    except urlerror.URLError as exc:
+        raise ValueError(f"OpenAI 挑战者网络失败: {exc}") from exc
+    choices = data.get("choices") or []
+    if not choices:
+        raise ValueError("OpenAI 挑战者没有返回 choice")
+    message = choices[0].get("message") or {}
+    return _compact_text(str(message.get("content") or ""))
+
+
+def _decision_runner(config: dict, prompt: str) -> str:
+    runner = str(config.get("runner") or "disabled")
+    if not config.get("enabled", runner != "disabled") or runner == "disabled":
+        raise ValueError("这个决策角色还没有启用")
+    timeout = int(config.get("timeout_seconds") or DEFAULT_DECISION_TIMEOUT_SECONDS)
+    model = str(config.get("model") or "").strip()
+    if runner == "openai_chat":
+        return _openai_chat(config, prompt, timeout)
+    executable = str(config.get("executable") or "").strip()
+    if not executable:
+        raise ValueError("决策角色缺少 executable")
+    exe = Path(executable)
+    if not exe.is_absolute() or not exe.exists():
+        raise ValueError("决策角色 executable 必须是存在的绝对路径")
+    if runner == "claude_code":
+        argv = [str(exe), "-p", "--output-format", "stream-json", "--verbose"]
+        if model:
+            argv.extend(["--model", model])
+        tools = str(config.get("tools") or "").strip()
+        if tools:
+            argv.extend(["--tools", tools])
+        allowed_tools = config.get("allowed_tools") or []
+        if isinstance(allowed_tools, list):
+            allowed_tools = ",".join(str(item).strip() for item in allowed_tools if str(item).strip())
+        else:
+            allowed_tools = str(allowed_tools).strip()
+        if allowed_tools:
+            argv.extend(["--allowedTools", allowed_tools])
+        completed = subprocess.run(
+            argv,
+            input=prompt,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=timeout,
+            env=_safe_llm_env(),
+        )
+        if completed.returncode != 0:
+            raise ValueError(_compact_text(completed.stderr or completed.stdout or "主大脑执行失败", 1200))
+        texts = []
+        for line in completed.stdout.splitlines():
+            try:
+                item = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if item.get("type") == "result" and isinstance(item.get("result"), str):
+                texts.append(item["result"])
+            msg = item.get("message")
+            if isinstance(msg, dict):
+                for part in msg.get("content") or []:
+                    if isinstance(part, dict) and part.get("type") == "text":
+                        texts.append(str(part.get("text") or ""))
+        return _compact_text(texts[-1] if texts else completed.stdout)
+    if runner == "kimi_cli":
+        argv = [str(exe), "--quiet", "-p", prompt]
+        if model:
+            argv[1:1] = ["--model", model]
+        completed = subprocess.run(
+            argv,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=timeout,
+            cwd=str(THINK_SITE_ROOT),
+            env=_safe_llm_env(),
+        )
+        if completed.returncode != 0:
+            raise ValueError(_compact_text(completed.stderr or completed.stdout or "挑战者执行失败", 1200))
+        return _compact_text(completed.stdout)
+    raise ValueError(f"不支持的决策 runner: {runner}")
+
+
+def _decision_meeting_config(config: dict) -> dict:
+    return config.get("decision_meeting") or {}
+
+
+def _conversation_text(messages: list[dict]) -> str:
+    lines = []
+    for item in messages[-20:]:
+        role = "老板" if item.get("role") == "boss" else "主大脑"
+        body = str(item.get("content") or "").strip()
+        if body:
+            lines.append(f"{role}: {body}")
+    return "\n\n".join(lines)
+
+
+def build_decision_plan(config: dict, messages: list[dict]) -> dict:
+    meeting = _decision_meeting_config(config)
+    brain = meeting.get("main_brain") or {}
+    convo = _conversation_text(messages)
+    if not convo:
+        raise ValueError("请先输入讨论内容")
+    system = str(brain.get("system_prompt") or "").strip() or (
+        "你是老板的前置主大脑。请把多轮讨论浓缩成结构化 v1 方案。"
+    )
+    prompt = f"""{system}
+
+请只返回 JSON, 不要 Markdown, 字段固定:
+{{
+  "title": "方案标题",
+  "objective": "目标",
+  "context": "上下文和前提",
+  "approach": "v1 方案",
+  "output_criteria": "产出标准",
+  "constraints": "约束",
+  "checkpoints": "回报节点"
+}}
+
+老板和主大脑讨论如下:
+{convo}
+"""
+    data = _extract_json_object(_decision_runner(brain, prompt))
+    return {
+        "title": str(data.get("title") or "v1 方案").strip(),
+        "objective": str(data.get("objective") or "").strip(),
+        "context": str(data.get("context") or "").strip(),
+        "approach": str(data.get("approach") or "").strip(),
+        "output_criteria": str(data.get("output_criteria") or "").strip(),
+        "constraints": str(data.get("constraints") or "").strip(),
+        "checkpoints": str(data.get("checkpoints") or "").strip(),
+    }
+
+
+def reply_decision_meeting(config: dict, messages: list[dict]) -> str:
+    meeting = _decision_meeting_config(config)
+    brain = meeting.get("main_brain") or {}
+    convo = _conversation_text(messages)
+    if not convo:
+        raise ValueError("请先输入讨论内容")
+    system = str(brain.get("system_prompt") or "").strip() or "你是老板的前置主大脑。"
+    prompt = f"""{system}
+
+请继续和老板 1v1 讨论。目标是把大方向澄清到足够形成 v1 方案。
+要求:
+- 用大白话, 不要技术黑话。
+- 一次最多给 3 个要点。
+- 如果信息足够, 明确说“我认为可以形成 v1 方案了”。
+- 不要派活, 不要改文件。
+
+当前讨论:
+{convo}
+"""
+    return _decision_runner(brain, prompt)
+
+
+def challenge_decision_plan(config: dict, plan: dict) -> dict:
+    meeting = _decision_meeting_config(config)
+    challengers = meeting.get("challengers") or []
+    challenger = next((c for c in challengers if c.get("enabled")), None)
+    if not challenger:
+        return {
+            "enabled": False,
+            "name": "魔鬼代言人",
+            "stance": "未启用",
+            "risks": ["挑战者插槽已预留，但当前配置是 disabled。"],
+            "omissions": [],
+            "suggestions": ["在 config/room.json 的 decision_meeting.challengers 中启用后再运行结构化审查。"],
+            "raw": "",
+        }
+    system = str(challenger.get("system_prompt") or "").strip() or (
+        "你是魔鬼代言人，只负责审查风险、漏洞和隐含假设。"
+    )
+    prompt = f"""{system}
+
+请审查下面 v1 方案。只返回 JSON, 不要 Markdown, 字段固定:
+{{
+  "stance": "同意 / 部分同意 / 反对",
+  "risks": ["风险, 每条一行"],
+  "omissions": ["遗漏, 每条一行"],
+  "suggestions": ["具体修改建议, 每条一行"]
+}}
+
+v1 方案:
+{json.dumps(plan, ensure_ascii=False, indent=2)}
+"""
+    raw = _decision_runner(challenger, prompt)
+    data = _extract_json_object(raw)
+    return {
+        "enabled": True,
+        "name": str(challenger.get("name") or "魔鬼代言人"),
+        "stance": str(data.get("stance") or "部分同意"),
+        "risks": [str(x) for x in (data.get("risks") or [])],
+        "omissions": [str(x) for x in (data.get("omissions") or [])],
+        "suggestions": [str(x) for x in (data.get("suggestions") or [])],
+        "raw": raw,
+    }
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -161,9 +483,17 @@ def default_project_id(config: dict) -> str:
 # Database
 # --------------------------------------------------------------------------- #
 
+class ClosingConnection(sqlite3.Connection):
+    def __exit__(self, exc_type: object, exc_value: object, traceback: object) -> None:
+        try:
+            super().__exit__(exc_type, exc_value, traceback)
+        finally:
+            self.close()
+
+
 def connect(db_path: Path) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30, factory=ClosingConnection)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
@@ -293,6 +623,7 @@ def init_db(conn: sqlite3.Connection, config: dict | None = None) -> None:
     _ensure_column(conn, "results", "gate_result_id", "INTEGER")
     _ensure_column(conn, "results", "gate_target", "TEXT NOT NULL DEFAULT ''")
     _ensure_column(conn, "results", "is_human_decision", "INTEGER NOT NULL DEFAULT 0")
+    _ensure_column(conn, "results", "decision_note", "TEXT NOT NULL DEFAULT ''")
     conn.execute(
         """
         CREATE UNIQUE INDEX IF NOT EXISTS idx_results_gate_result
@@ -647,11 +978,12 @@ def ingest_agent_room_raw_output(conn: sqlite3.Connection, event: dict, project_
     message_id = int(event["message_id"])
     worker = str(event.get("worker", "")).strip()
     summary = gb.summarize_raw_output(raw, {"id": message_id, "subject": event.get("subject", "")})
+    namespaced_result_id = 9_000_000_000_000 + message_id * 100_000 + delivery_id
     payload = {
         "project_id": project_id,
         "gate_message_id": message_id,
         "gate_delivery_id": delivery_id,
-        "gate_result_id": delivery_id,
+        "gate_result_id": namespaced_result_id,
         "worker_agent": worker,
         "target": summary["target"],
         "plain_language": summary["plain_language"],
@@ -668,18 +1000,27 @@ def ingest_bridge_gate_result(conn: sqlite3.Connection, payload: dict) -> dict:
     if not project_id:
         raise ValueError("project_id is required")
     gate_result_id = int(payload["gate_result_id"])
+    gate_message_id = int(payload.get("gate_message_id") or 0)
+    gate_delivery_id = int(payload.get("gate_delivery_id") or 0)
+    assignee = gb.group_assignee(
+        str(payload.get("worker_agent", "")).strip(),
+        str(payload.get("assignee", "")).strip() or None,
+    )
     existing = conn.execute(
-        "SELECT id FROM results WHERE project_id = ? AND gate_result_id = ?",
-        (project_id, gate_result_id),
+        """
+        SELECT id FROM results
+        WHERE project_id = ?
+          AND gate_message_id = ?
+          AND gate_delivery_id = ?
+          AND gate_result_id = ?
+          AND verifier = ?
+        """,
+        (project_id, gate_message_id, gate_delivery_id, gate_result_id, assignee),
     ).fetchone()
     if existing:
         conn.commit()
         return {"id": int(existing["id"]), "created": False, "project_id": project_id}
 
-    assignee = gb.group_assignee(
-        str(payload.get("worker_agent", "")).strip(),
-        str(payload.get("assignee", "")).strip() or None,
-    )
     ensure_agent(conn, project_id, assignee)
     task_id = _resolve_bridge_task_id(
         conn, project_id, assignee, payload.get("task_id")
@@ -753,7 +1094,8 @@ def list_boss_state(conn: sqlite3.Connection, project_id: str) -> dict:
 
 
 def decide_result(conn, result_id, status, decided_by="you",
-                  effective_test_status: str | None = None) -> None:
+                  effective_test_status: str | None = None,
+                  decision_note: str = "") -> dict:
     if status not in {"approved", "rejected"}:
         raise ValueError("status must be approved or rejected")
     row = conn.execute(
@@ -770,6 +1112,7 @@ def decide_result(conn, result_id, status, decided_by="you",
         raise ValueError(f"result {result_id} is not pending (got {row['review_status']})")
     require_boss_decider(conn, row["project_id"], decided_by)
     now = utc_now()
+    decision_note = str(decision_note or "").strip()
     if status == "approved":
         eff = effective_test_status or row["claimed_test_status"] or "none"
         if eff not in TEST_STATUSES:
@@ -777,10 +1120,11 @@ def decide_result(conn, result_id, status, decided_by="you",
         conn.execute(
             """
             UPDATE results SET review_status = 'approved', test_status = ?,
-                   decided_by = ?, decided_at = ?, is_human_decision = 1
+                   decided_by = ?, decided_at = ?, is_human_decision = 1,
+                   decision_note = ?
             WHERE id = ?
             """,
-            (eff, decided_by, now, result_id),
+            (eff, decided_by, now, decision_note, result_id),
         )
         task = {
             "id": row["task_id"],
@@ -798,10 +1142,11 @@ def decide_result(conn, result_id, status, decided_by="you",
         conn.execute(
             """
             UPDATE results SET review_status = 'rejected', test_status = 'fail',
-                   decided_by = ?, decided_at = ?, is_human_decision = 1
+                   decided_by = ?, decided_at = ?, is_human_decision = 1,
+                   decision_note = ?
             WHERE id = ?
             """,
-            (decided_by, now, result_id),
+            (decided_by, now, decision_note, result_id),
         )
         if row["gate_result_id"]:
             try:
@@ -811,10 +1156,38 @@ def decide_result(conn, result_id, status, decided_by="you",
         wb.enqueue_wake(
             conn, row["project_id"], row["assignee"], "result_rejected", "result", result_id,
             row["task_title"] or f"task #{row['task_id']}",
-            {"task_id": row["task_id"], "verdict": row["verdict"]},
+            {"task_id": row["task_id"], "verdict": row["verdict"], "comment": decision_note},
             commit=False,
         )
+        pm_body = "\n".join(
+            [
+                f"老板退回了结果卡 #{result_id}，请你组织修改并重新提交最终结果。",
+                "",
+                f"原任务: {row['task_title']}",
+                f"原执行角色: {row['assignee']}",
+                f"结果摘要: {row['verdict']}",
+                f"预览/成品: {row['preview']}",
+                "",
+                "老板评论:",
+                decision_note or "未填写具体评论，请根据结果卡内容重新检查并修正。",
+            ]
+        )
+        pm_message_id = None
+        try:
+            out = gb.send_pending_message(
+                "you",
+                "claude-pm",
+                pm_body,
+                subject=f"返工: {row['task_title']}",
+                kind="task",
+            )
+            pm_message_id = int(out.get("id") or out.get("message_id") or 0) or None
+            if pm_message_id:
+                gb.approve_message(pm_message_id)
+        except RuntimeError:
+            pm_message_id = None
     conn.commit()
+    return {"pm_message_id": pm_message_id if status == "rejected" else None}
 
 
 def list_results(conn, project_id, limit=50) -> list[dict]:
@@ -1275,6 +1648,17 @@ class BoardHandler(BaseHTTPRequestHandler):
                     )
                     self.send_json(out)
                     return
+                if parsed.path == "/api/docs/upload":
+                    payload = self.read_json()
+                    out = wb.upload_docs(
+                        self.docs_root,
+                        conn,
+                        files=payload.get("files") or [],
+                        label=str(payload.get("label", "同步中")).strip() or "同步中",
+                        owner=str(payload.get("owner", "老板")).strip() or "老板",
+                    )
+                    self.send_json(out)
+                    return
 
                 if parsed.path == "/api/discussions":
                     payload = self.read_json()
@@ -1286,6 +1670,43 @@ class BoardHandler(BaseHTTPRequestHandler):
                         initial_note=str(payload.get("initial_note", "")),
                     )
                     self.send_json({"ok": True, "discussion_id": did, "project": project})
+                    return
+
+                if parsed.path == "/api/decision/plan":
+                    payload = self.read_json()
+                    messages = payload.get("messages") or []
+                    if not isinstance(messages, list):
+                        self.send_json({"error": "messages must be a list"}, status=400)
+                        return
+                    out = build_decision_plan(self.config, messages)
+                    self.send_json({"ok": True, "plan": out})
+                    return
+
+                if parsed.path == "/api/decision/reply":
+                    payload = self.read_json()
+                    messages = payload.get("messages") or []
+                    if not isinstance(messages, list):
+                        self.send_json({"error": "messages must be a list"}, status=400)
+                        return
+                    reply = reply_decision_meeting(self.config, messages)
+                    self.send_json({"ok": True, "reply": reply})
+                    return
+
+                if parsed.path == "/api/decision/challenge":
+                    payload = self.read_json()
+                    plan = payload.get("plan") or {}
+                    if not isinstance(plan, dict):
+                        self.send_json({"error": "plan must be an object"}, status=400)
+                        return
+                    out = challenge_decision_plan(self.config, plan)
+                    self.send_json({"ok": True, "challenge": out})
+                    return
+
+                parts = parsed.path.strip("/").split("/")
+                if len(parts) == 3 and parts[:2] == ["api", "docs"] and parts[2] == "delete":
+                    payload = self.read_json()
+                    out = wb.delete_doc(self.docs_root, conn, str(payload.get("path", "")).strip())
+                    self.send_json(out)
                     return
 
                 parts = parsed.path.strip("/").split("/")
@@ -1317,14 +1738,15 @@ class BoardHandler(BaseHTTPRequestHandler):
                     result_id = int(parts[2])
                     action = parts[3]
                     if action in {"approve", "reject"}:
-                        payload = self.read_json() if action == "approve" else {}
-                        decide_result(
+                        payload = self.read_json()
+                        out = decide_result(
                             conn, result_id,
                             "approved" if action == "approve" else "rejected",
                             decided_by=str(payload.get("decided_by", "you")),
                             effective_test_status=payload.get("effective_test_status"),
+                            decision_note=str(payload.get("comment", "")).strip(),
                         )
-                        self.send_json({"ok": True})
+                        self.send_json({"ok": True, **out})
                         return
                 if len(parts) == 4 and parts[:2] == ["api", "tasks"]:
                     task_id = int(parts[2])
@@ -1354,11 +1776,22 @@ class BoardHandler(BaseHTTPRequestHandler):
                     payload = self.read_json()
                     target = str(payload.get("target", "")).strip()
                     body = str(payload.get("body", "")).strip()
+                    raw_paths = payload.get("file_paths") or []
+                    if isinstance(raw_paths, str):
+                        raw_paths = raw_paths.splitlines()
+                    file_paths = [str(path).strip() for path in raw_paths if str(path).strip()]
+                    uploaded_files = payload.get("uploaded_files") or []
                     if not target:
                         self.send_json({"error": "target is required"}, status=400)
                         return
                     if not body:
                         self.send_json({"error": "body is required"}, status=400)
+                        return
+                    try:
+                        body = append_local_files_to_body(body, file_paths)
+                        body = append_uploaded_files_to_body(body, uploaded_files)
+                    except ValueError as exc:
+                        self.send_json({"error": str(exc)}, status=400)
                         return
                     try:
                         out = gb.send_pending_message(

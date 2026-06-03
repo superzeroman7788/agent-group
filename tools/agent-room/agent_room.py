@@ -35,13 +35,23 @@ SUPPORTED_RUNNERS = {
     "codex_thread",
     "cursor_cli",
     "cursor_cloud",
+    "hermes_cli",
+    "kimi_cli",
     "openclaw_webhook",
     "hermes_webhook",
     "pi_webhook",
 }
 WEBHOOK_RUNNERS = {"cursor_cloud", "openclaw_webhook", "hermes_webhook", "pi_webhook"}
-PM_DISPATCH_TARGETS = {"codex-worker", "cursor-worker", "codex-qa"}
+PM_DISPATCH_TARGETS = {"codex-worker", "cursor-worker", "hermes-worker", "kimi-worker", "codex-qa"}
 PM_DISPATCH_MARKER = "AGENT_ROOM_DISPATCH_JSON:"
+
+
+class ClosingConnection(sqlite3.Connection):
+    def __exit__(self, exc_type: object, exc_value: object, traceback: object) -> None:
+        try:
+            super().__exit__(exc_type, exc_value, traceback)
+        finally:
+            self.close()
 
 
 def utc_now() -> str:
@@ -50,7 +60,7 @@ def utc_now() -> str:
 
 def connect(db_path: Path) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30, factory=ClosingConnection)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
@@ -630,6 +640,26 @@ def safe_runner_env(message: dict, role: dict) -> dict[str, str]:
         env["AGENT_ROOM_CURSOR_EXECUTABLE"] = role["executable"]
     if role["runner"] == "cursor_cli" and role.get("chat_id"):
         env["AGENT_ROOM_CURSOR_CHAT_ID"] = role["chat_id"]
+    if role["runner"] == "hermes_cli" and role.get("executable"):
+        env["AGENT_ROOM_HERMES_EXECUTABLE"] = role["executable"]
+    if role["runner"] == "hermes_cli" and role.get("profile_name"):
+        env["AGENT_ROOM_HERMES_PROFILE"] = role["profile_name"]
+    if role["runner"] == "hermes_cli" and role.get("session_id"):
+        env["AGENT_ROOM_HERMES_SESSION_ID"] = role["session_id"]
+    if role["runner"] == "hermes_cli" and role.get("model"):
+        env["AGENT_ROOM_HERMES_MODEL"] = role["model"]
+    if role["runner"] == "hermes_cli" and role.get("provider"):
+        env["AGENT_ROOM_HERMES_PROVIDER"] = role["provider"]
+    if role["runner"] == "hermes_cli" and role.get("toolsets"):
+        env["AGENT_ROOM_HERMES_TOOLSETS"] = role["toolsets"]
+    if role["runner"] == "kimi_cli" and role.get("executable"):
+        env["AGENT_ROOM_KIMI_EXECUTABLE"] = role["executable"]
+    if role["runner"] == "kimi_cli" and role.get("session_id"):
+        env["AGENT_ROOM_KIMI_SESSION_ID"] = role["session_id"]
+    if role["runner"] == "kimi_cli" and role.get("model"):
+        env["AGENT_ROOM_KIMI_MODEL"] = role["model"]
+    if role["runner"] == "kimi_cli" and role.get("agent"):
+        env["AGENT_ROOM_KIMI_AGENT"] = role["agent"]
     if role.get("handoff_doc"):
         env["AGENT_ROOM_HANDOFF_DOC"] = role["handoff_doc"]
     return env
@@ -674,6 +704,16 @@ def role_config(config: dict, agent: str) -> dict:
         executable = Path(str(role["executable"]))
         if not executable.is_absolute() or not executable.exists():
             raise ValueError(f"agent {agent} cursor_cli executable must be an existing absolute path")
+        role["executable"] = str(executable)
+    if role["runner"] == "hermes_cli" and role.get("executable"):
+        executable = Path(str(role["executable"]))
+        if not executable.is_absolute() or not executable.exists():
+            raise ValueError(f"agent {agent} hermes_cli executable must be an existing absolute path")
+        role["executable"] = str(executable)
+    if role["runner"] == "kimi_cli" and role.get("executable"):
+        executable = Path(str(role["executable"]))
+        if not executable.is_absolute() or not executable.exists():
+            raise ValueError(f"agent {agent} kimi_cli executable must be an existing absolute path")
         role["executable"] = str(executable)
     if role["runner"] == "claude_code" and role.get("executable"):
         executable = Path(str(role["executable"]))
@@ -843,6 +883,28 @@ def pm_source_message_id(context: str) -> int | None:
     return int(match.group(1)) if match else None
 
 
+def is_product_pm_aggregate(conn: sqlite3.Connection, source_message_id: int, rows: list[dict]) -> bool:
+    source = conn.execute("SELECT subject, body FROM messages WHERE id = ?", (source_message_id,)).fetchone()
+    source_text = " ".join(
+        [
+            str(source["subject"] if source else ""),
+            str(source["body"] if source else ""),
+            " ".join(str(row.get("subject") or "") for row in rows),
+        ]
+    ).lower()
+    test_markers = (
+        "测试",
+        "test",
+        "smoke",
+        "自动接收",
+        "自动回复",
+        "fixed-dialog",
+        "receive test",
+        "qa receive",
+    )
+    return not any(marker in source_text for marker in test_markers)
+
+
 def maybe_bridge_pm_aggregate(config: dict, conn: sqlite3.Connection, source_message_id: int) -> None:
     rows = [
         row_to_dict(row)
@@ -859,6 +921,8 @@ def maybe_bridge_pm_aggregate(config: dict, conn: sqlite3.Connection, source_mes
         )
     ]
     if not rows or any(row.get("delivery_status") not in {"delivered", "failed"} for row in rows):
+        return
+    if not is_product_pm_aggregate(conn, source_message_id, rows):
         return
     delivered = [row for row in rows if row.get("delivery_status") == "delivered"]
     failed = [row for row in rows if row.get("delivery_status") == "failed"]
@@ -1190,8 +1254,21 @@ def cmd_config_example(args: argparse.Namespace) -> None:
                 "handler_profile": "adapter-only",
             },
             "hermes-worker": {
-                "runner": "disabled",
-                "handler_profile": "adapter-only",
+                "runner": "hermes_cli",
+                "handler_profile": "reviewer",
+                "workspace": str(ROOT),
+                "sandbox": "read-only",
+                "executable": "/Users/bryan/.local/bin/hermes",
+                "profile_name": "productmanager",
+                "timeout_seconds": 900,
+            },
+            "kimi-worker": {
+                "runner": "kimi_cli",
+                "handler_profile": "reviewer",
+                "workspace": str(ROOT),
+                "sandbox": "read-only",
+                "executable": "/Users/bryan/.local/bin/kimi",
+                "timeout_seconds": 900,
             },
             "pi-worker": {
                 "runner": "disabled",

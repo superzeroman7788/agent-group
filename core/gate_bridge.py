@@ -10,7 +10,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-GATE_URL = os.environ.get("AGENT_ROOM_URL", "http://127.0.0.1:8765").rstrip("/")
+GATE_URL = os.environ.get("AGENT_ROOM_URL", "http://127.0.0.1:8776").rstrip("/")
 
 # agent-room worker names → agent-group assignee names (MERGE_PLAN §2.1)
 GATE_TO_GROUP: dict[str, str] = {

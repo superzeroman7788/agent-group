@@ -5,10 +5,62 @@
     "host": "127.0.0.1",
     "port": 8766
   },
+  "agent_room_url": "http://127.0.0.1:8776",
   "human": {
     "name": "you",
     "role": "老板 / 拍板",
     "color": "#2f3b4a"
+  },
+  "decision_meeting": {
+    "main_brain": {
+      "enabled": true,
+      "runner": "claude_code",
+      "executable": "/Users/bryan/Library/Application Support/Claude/claude-code/2.1.156/claude.app/Contents/MacOS/claude",
+      "tools": "default",
+      "allowed_tools": ["WebSearch", "WebFetch"],
+      "timeout_seconds": 300,
+      "system_prompt": "你是老板的前置主大脑。和老板讨论后,把想法压缩成能交给项目管家的 v1 方案。不要执行任务,不要派活,只负责澄清目标、约束、产出标准。"
+    },
+    "challengers": [
+      {
+        "id": "openai-devils-advocate",
+        "name": "魔鬼代言人（OpenAI）",
+        "enabled": true,
+        "runner": "openai_chat",
+        "model": "gpt-4.1-mini",
+        "api_key_env": "OPENAI_API_KEY",
+        "base_url": "https://api.openai.com/v1",
+        "temperature": 0.2,
+        "timeout_seconds": 300,
+        "system_prompt": "你是魔鬼代言人。你不执行任务,只审查方案里的风险、漏洞、遗漏和隐含假设。输出必须克制、具体、可修改。"
+      },
+      {
+        "id": "kimi-designer-challenger",
+        "name": "设计师（Kimi）",
+        "enabled": false,
+        "runner": "kimi_cli",
+        "executable": "/Users/bryan/.local/bin/kimi",
+        "timeout_seconds": 300,
+        "system_prompt": "你是设计师视角的挑战者。只审查体验、表达、视觉层级和用户理解风险。"
+      },
+      {
+        "id": "claude-pm-challenger",
+        "name": "项目管家（Claude）",
+        "enabled": false,
+        "runner": "claude_code",
+        "executable": "/Users/bryan/Library/Application Support/Claude/claude-code/2.1.156/claude.app/Contents/MacOS/claude",
+        "timeout_seconds": 300,
+        "system_prompt": "你是项目管家视角的挑战者。只审查任务拆分、交付边界、验收标准和执行风险。"
+      },
+      {
+        "id": "hermes-ops-challenger",
+        "name": "运营专家（Hermes）",
+        "enabled": false,
+        "runner": "disabled",
+        "timeout_seconds": 300,
+        "system_prompt": "预留给运营专家视角。启用前需要补齐 Hermes 的决策 runner 配置。"
+      }
+    ]
   },
   "projects": [
     {
@@ -18,9 +70,11 @@
       "director": "dormant",
       "agents": [
         { "name": "codex-pm", "role": "项目管家:拆任务、收结论", "color": "#515f8a", "cost": "expensive" },
-        { "name": "codex-fe", "role": "前端同事:页面与交互", "color": "#2f8a86", "cost": "cheap" },
-        { "name": "cursor-be", "role": "后端同事:数据与支撑", "color": "#2f6f9f", "cost": "expensive" },
-        { "name": "codex-qa", "role": "Codex 质检:临时测试自动同步", "color": "#8a5a2f", "cost": "cheap" }
+        { "name": "codex-fe", "role": "前端程序员（Codex）:页面与交互", "color": "#2f8a86", "cost": "cheap" },
+        { "name": "cursor-be", "role": "后端程序员（Cursor）:数据与支撑", "color": "#2f6f9f", "cost": "expensive" },
+        { "name": "hermes-worker", "role": "运营专家（Hermes）:消息与外部协作", "color": "#7b5bb8", "cost": "cheap" },
+        { "name": "kimi-worker", "role": "设计师（Kimi）:设计与内容辅助", "color": "#2f7d61", "cost": "cheap" },
+        { "name": "codex-qa", "role": "临时工（Codex）:临时测试自动同步", "color": "#8a5a2f", "cost": "cheap" }
       ]
     },
     {

@@ -57,8 +57,21 @@
       "handler_profile": "adapter-only"
     },
     "hermes-worker": {
-      "runner": "disabled",
-      "handler_profile": "adapter-only"
+      "runner": "hermes_cli",
+      "handler_profile": "reviewer",
+      "workspace": "/Users/bryan/think",
+      "sandbox": "read-only",
+      "executable": "/Users/bryan/.local/bin/hermes",
+      "profile_name": "productmanager",
+      "timeout_seconds": 900
+    },
+    "kimi-worker": {
+      "runner": "kimi_cli",
+      "handler_profile": "reviewer",
+      "workspace": "/Users/bryan/think",
+      "sandbox": "read-only",
+      "executable": "/Users/bryan/.local/bin/kimi",
+      "timeout_seconds": 900
     },
     "pi-worker": {
       "runner": "disabled",

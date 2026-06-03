@@ -6,15 +6,17 @@ const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 /** Unified worker labels (gate id ↔ group role — one name in UI). */
 const WORKER_LABEL = {
   "claude-pm": "项目管家",
-  "codex-worker": "前端同事",
-  "cursor-worker": "后端同事",
-  codex: "前端同事",
-  "codex-fe": "前端同事",
-  cursor: "后端同事",
-  "cursor-be": "后端同事",
-  reviewer: "后端同事(只看不改)",
+  "codex-worker": "前端程序员（Codex）",
+  "cursor-worker": "后端程序员（Cursor）",
+  "hermes-worker": "运营专家（Hermes）",
+  "kimi-worker": "设计师（Kimi）",
+  codex: "前端程序员（Codex）",
+  "codex-fe": "前端程序员（Codex）",
+  cursor: "后端程序员（Cursor）",
+  "cursor-be": "后端程序员（Cursor）",
+  reviewer: "后端程序员（Cursor，只看不改）",
   "codex-pm": "项目管家",
-  "codex-qa": "Codex 质检",
+  "codex-qa": "临时工（Codex）",
   cowork: "历史管家",
   you: "老板",
 };
@@ -33,12 +35,23 @@ const DELIVERY_STATUS_LABEL = {
 
 let bossResultsView = "pending";
 let bossView = "overview";
+let decisionMessages = [];
+let decisionPlan = null;
+let decisionChallenge = null;
+let distributionMessages = [];
+let distributionPlan = null;
+let distributionChallenge = null;
 
 function deliveryStatusLabel(s) {
   return DELIVERY_STATUS_LABEL[s] || s || "—";
 }
 
 const DISPATCH_DRAFT_KEY = "boss-dispatch-draft";
+const DECISION_DRAFT_KEY = `decision-meeting-draft:${project}`;
+const DISTRIBUTION_DRAFT_KEY = `project-distribution-draft:${project}`;
+const ACTIVE_PAGE_KEY = `active-page:${project}`;
+const MAX_UI_FILE_BYTES = 200000;
+const MAX_UI_FILES = 5;
 
 function insertTextAtCursor(el, text) {
   const start = el.selectionStart ?? el.value.length;
@@ -58,10 +71,33 @@ function readDispatchPayload() {
   return { subject: firstLine, body: text || firstLine };
 }
 
+function fileInputSummary(input) {
+  const files = [...(input?.files || [])];
+  if (!files.length) return "未选择文件";
+  return files.map((file) => file.name).join("、");
+}
+
+async function readPickedFiles(input) {
+  const files = [...(input?.files || [])];
+  if (files.length > MAX_UI_FILES) throw new Error(`一次最多选择 ${MAX_UI_FILES} 个文件`);
+  const out = [];
+  for (const file of files) {
+    if (file.size > MAX_UI_FILE_BYTES) throw new Error(`${file.name} 太大，单个文件最多 200KB`);
+    out.push({ name: file.name, text: await file.text() });
+  }
+  return out;
+}
+
+function updatePickedFileLabel(input) {
+  const label = input?.closest(".file-picker")?.querySelector(".picked-files");
+  if (label) label.textContent = fileInputSummary(input);
+}
+
 /** IME + in-app browser: avoid virtual clipboard API; guard composition. */
 function initBossDispatchForm() {
   const panel = $("#bossDispatchPanel");
   const ta = $("#bossDispatchText");
+  const fileInput = $("#bossDispatchFileInput");
   if (!panel || !ta) return;
 
   panel._dispatchComposing = false;
@@ -85,6 +121,7 @@ function initBossDispatchForm() {
     saveDraft();
   });
   ta.addEventListener("input", saveDraft);
+  fileInput?.addEventListener("change", () => updatePickedFileLabel(fileInput));
 
   ta.addEventListener("paste", (e) => {
     const clip = e.clipboardData?.getData("text/plain");
@@ -138,11 +175,18 @@ const PAGE_HTML = {
           inputmode="text"
           wrap="soft"
         ></textarea>
+        <label class="file-picker">
+          <input id="bossDispatchFileInput" type="file" multiple>
+          <span class="btn">选择本地文件</span>
+          <span class="picked-files">未选择文件</span>
+        </label>
         <div class="row dispatch-actions">
           <select id="bossDispatchWorker" data-testid="boss-dispatch-worker">
             <option value="claude-pm">项目管家</option>
-            <option value="codex-worker">前端同事</option>
-            <option value="cursor-worker">后端同事</option>
+            <option value="codex-worker">前端程序员（Codex）</option>
+            <option value="cursor-worker">后端程序员（Cursor）</option>
+            <option value="hermes-worker">运营专家（Hermes）</option>
+            <option value="kimi-worker">设计师（Kimi）</option>
           </select>
           <button class="btn primary" id="bossDispatch" data-testid="boss-dispatch-submit" type="button">发出待批</button>
         </div>
@@ -162,33 +206,114 @@ const PAGE_HTML = {
   `,
   discussion: () => `
     <div class="topbar">
-      <div><div class="crumb">讨论区</div><h1>讨论 · 形成老板结论</h1></div>
-      <button class="btn primary" id="discNew">新建讨论</button>
+      <div><div class="crumb">项目管理区 / 项目讨论</div><h1>项目讨论</h1></div>
+      <button class="btn" id="decisionReset">重新开始</button>
     </div>
-    <div class="grid-2">
-      <div class="input-card">
-        <div class="field-label"><span>老板先说</span><span>结论生成入口</span></div>
-        <input id="discTitle" type="text" placeholder="讨论标题">
-        <textarea id="discNote" placeholder="目标与约束…"></textarea>
-        <div class="actions" style="margin-top:10px;justify-content:flex-end">
-          <button class="btn primary" id="discSave">保存讨论</button>
+    <div class="decision-layout">
+      <section class="panel decision-chat">
+        <div class="panel-head"><h2>第一步 · 先聊清楚</h2><span class="chip blue">老板 + 主大脑</span></div>
+        <div class="panel-body">
+          <div id="decisionChatLog" class="decision-chat-log"></div>
+          <textarea id="decisionInput" rows="4" placeholder="写项目方向、目标、用户、边界或补充。这里不派活，只把方案聊清楚。"></textarea>
+          <div class="row dispatch-actions">
+            <button class="btn" id="decisionSend" type="button">发送给主大脑</button>
+            <button class="btn primary" id="decisionMakePlan" type="button">形成项目文档</button>
+          </div>
         </div>
-        <div id="discList" class="review-list" style="margin-top:14px"></div>
-      </div>
-      <aside class="panel">
-        <div class="panel-head"><h2>老板结论</h2></div>
-        <div class="panel-body conclusion">
-          <textarea id="discConclusion" placeholder="本轮结论…"></textarea>
-          <input id="discDocPath" type="text" value="draft/workbench-decisions.md" style="margin-top:10px">
-          <button class="btn good" id="discFinalize" style="margin-top:10px">确认并写入文档</button>
+      </section>
+      <section class="decision-review-grid">
+        <div class="panel">
+          <div class="panel-head"><h2>第二步 · 项目文档</h2><span class="chip green">草稿</span></div>
+          <div class="panel-body" id="decisionPlanBox"><div class="empty-note">聊完后点「形成项目文档」</div></div>
         </div>
-      </aside>
+        <div class="panel">
+          <div class="panel-head"><h2>挑战者审查</h2><span class="chip amber">魔鬼代言人</span></div>
+          <div class="panel-body" id="decisionChallengeBox"><div class="empty-note">方案形成后自动审查；未启用时会明确提示。</div></div>
+        </div>
+      </section>
+      <section class="panel">
+        <div class="panel-head"><h2>第三步 · 定稿</h2><span class="chip amber">只生成项目文档，不发给项目管家</span></div>
+        <div class="panel-body">
+          <div class="row dispatch-actions">
+            <button class="btn good" id="decisionAccept" type="button">采纳文档</button>
+            <button class="btn" id="decisionEditAccept" type="button">修改后采纳</button>
+            <button class="btn bad" id="decisionRework" type="button">打回重议</button>
+          </div>
+          <textarea id="decisionPackage" rows="6" placeholder="项目文档会出现在这里，可修改后生成到项目文档区。"></textarea>
+          <div class="row dispatch-actions">
+            <button class="btn primary" id="decisionSaveDoc" type="button">生成项目文档</button>
+          </div>
+        </div>
+      </section>
+    </div>
+  `,
+  distribution: () => `
+    <div class="topbar">
+      <div><div class="crumb">项目管理区 / 项目分发</div><h1>项目分发</h1></div>
+      <button class="btn" id="distributionReset">重新开始</button>
+    </div>
+    <div class="decision-layout">
+      <section class="panel decision-chat">
+        <div class="panel-head"><h2>第一步 · 审核项目文档</h2><span class="chip blue">老板 + 主大脑</span></div>
+        <div class="panel-body">
+          <div id="distributionChatLog" class="decision-chat-log"></div>
+          <textarea id="distributionInput" rows="4" placeholder="粘贴或概括项目文档，也可以写你想怎么分发。主大脑会先审核，再形成拆解文件。"></textarea>
+          <div class="row dispatch-actions">
+            <button class="btn" id="distributionSend" type="button">发送给主大脑</button>
+            <button class="btn primary" id="distributionMakePlan" type="button">生成拆解文件</button>
+          </div>
+        </div>
+      </section>
+      <section class="decision-review-grid">
+        <div class="panel">
+          <div class="panel-head"><h2>第二步 · 拆解文件</h2><span class="chip green">待老板审核</span></div>
+          <div class="panel-body" id="distributionPlanBox"><div class="empty-note">先把项目文档发给主大脑审核</div></div>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><h2>风险复核</h2><span class="chip amber">挑战者</span></div>
+          <div class="panel-body" id="distributionChallengeBox"><div class="empty-note">拆解文件生成后自动复核。</div></div>
+        </div>
+      </section>
+      <section class="panel">
+        <div class="panel-head"><h2>第三步 · 交给项目管家</h2><span class="chip amber">老板同意后才进入待批</span></div>
+        <div class="panel-body">
+          <div class="row dispatch-actions">
+            <button class="btn good" id="distributionAccept" type="button">审核通过</button>
+            <button class="btn" id="distributionEditAccept" type="button">修改后通过</button>
+            <button class="btn bad" id="distributionRework" type="button">打回重议</button>
+          </div>
+          <textarea id="distributionPackage" rows="6" placeholder="拆解文件会出现在这里。老板审核通过后，发给项目管家制定分配方案。"></textarea>
+          <div class="row dispatch-actions">
+            <button class="btn" id="distributionSaveDoc" type="button">保存拆解文件</button>
+            <button class="btn primary" id="distributionSendPm" type="button">发给项目管家</button>
+          </div>
+        </div>
+      </section>
     </div>
   `,
   docs: () => `
     <div class="topbar">
       <div><div class="crumb">项目文档</div><h1>项目文档</h1></div>
       <button class="btn" id="docsReload">刷新</button>
+    </div>
+    <div class="panel dispatch-panel doc-upload-panel">
+      <div class="panel-head"><h2>上传本地文件</h2><span class="chip green">所有角色可读</span></div>
+      <div class="panel-body">
+        <label class="file-picker">
+          <input id="docsUploadInput" type="file" multiple>
+          <span class="btn">选择本地文件</span>
+          <span class="picked-files">未选择文件</span>
+        </label>
+        <div class="row dispatch-actions">
+          <select id="docsUploadLabel">
+            <option value="同步中">普通资料</option>
+            <option value="老板结论">老板结论</option>
+            <option value="需复核">需复核</option>
+            <option value="自动留存">自动留存</option>
+          </select>
+          <button class="btn primary" id="docsUploadSubmit" type="button">上传到文档区</button>
+        </div>
+      </div>
     </div>
     <div class="doc-layout">
       <div class="panel flat"><div class="panel-head"><h2>文档列表</h2></div>
@@ -209,9 +334,24 @@ const PAGE_HTML = {
       <div><h2>${title}</h2><div class="muted small" style="margin-top:6px">${hint}</div></div>
       <div class="heartbeat role-metrics"></div>
     </div>
+    <div class="panel dispatch-panel role-dispatch-panel">
+      <div class="panel-head"><h2>直接派活</h2><span class="chip amber">仍然先到待批</span></div>
+      <div class="panel-body dispatch-ime-safe role-dispatch-form">
+        <textarea class="role-dispatch-text" rows="3" placeholder="写给这个角色的任务。第一行会作为标题。"></textarea>
+        <label class="file-picker">
+          <input class="role-dispatch-file" type="file" multiple>
+          <span class="btn">选择本地文件</span>
+          <span class="picked-files">未选择文件</span>
+        </label>
+        <div class="row dispatch-actions">
+          <button class="btn primary role-dispatch-submit" type="button">发出待批</button>
+        </div>
+      </div>
+    </div>
     <section class="role-workflow"></section>
     <div class="section-title role-inbox-title"><h2>旧消息</h2><span class="muted small">历史内容不再打扰你，需要时还能翻</span></div>
     <div class="trace-list role-items"></div>
+    <section class="role-docs"></section>
   `,
 };
 
@@ -228,6 +368,380 @@ async function api(path, opts = {}) {
   return data;
 }
 
+async function sendGateTask({ target, subject, body, uploaded_files = [] }) {
+  return api("/api/gate/messages", {
+    method: "POST",
+    body: {
+      sender: "you",
+      target,
+      subject: subject || body.slice(0, 80),
+      body,
+      uploaded_files,
+      kind: "task",
+    },
+  });
+}
+
+function renderDecisionChat() {
+  const box = $("#decisionChatLog");
+  if (!box) return;
+  box.innerHTML =
+    decisionMessages
+      .map((m) => `
+        <div class="decision-bubble ${m.role === "boss" ? "boss" : "brain"}">
+          <b>${m.role === "boss" ? "老板" : "主大脑"}</b>
+          <p>${esc(m.content)}</p>
+        </div>`)
+      .join("") || `<div class="empty-note">先写一个方向，主大脑会帮你把想法问清楚。</div>`;
+  box.scrollTop = box.scrollHeight;
+}
+
+function sectionRows(data, fields) {
+  return fields
+    .map(([key, label]) => `<div class="section-row"><b>${esc(label)}</b><p>${esc(data?.[key] || "未填写")}</p></div>`)
+    .join("");
+}
+
+function renderDecisionPlan() {
+  const box = $("#decisionPlanBox");
+  if (!box) return;
+  if (!decisionPlan) {
+    box.innerHTML = `<div class="empty-note">聊完后点「形成 v1 方案」</div>`;
+    return;
+  }
+  box.innerHTML = `
+    <div class="model-card decision-card">
+      <header><strong>${esc(decisionPlan.title || "v1 方案")}</strong><span class="chip green">v1</span></header>
+      <div class="sections">
+        ${sectionRows(decisionPlan, [
+          ["objective", "目标"],
+          ["context", "上下文"],
+          ["approach", "方案"],
+          ["output_criteria", "产出标准"],
+          ["constraints", "约束"],
+          ["checkpoints", "回报节点"],
+        ])}
+      </div>
+    </div>`;
+}
+
+function renderDecisionChallenge() {
+  const box = $("#decisionChallengeBox");
+  if (!box) return;
+  if (!decisionChallenge) {
+    box.innerHTML = `<div class="empty-note">方案形成后自动审查；未启用时会明确提示。</div>`;
+    return;
+  }
+  const list = (items) => (items || []).map((x) => `<li>${esc(x)}</li>`).join("") || "<li>无</li>";
+  box.innerHTML = `
+    <div class="challenge-box">
+      <div class="challenge-stance"><b>立场</b><span class="chip amber">${esc(decisionChallenge.stance || "未给出")}</span></div>
+      <h3>风险</h3><ul>${list(decisionChallenge.risks)}</ul>
+      <h3>遗漏</h3><ul>${list(decisionChallenge.omissions)}</ul>
+      <h3>建议</h3><ul>${list(decisionChallenge.suggestions)}</ul>
+    </div>`;
+}
+
+function renderDistributionChat() {
+  const box = $("#distributionChatLog");
+  if (!box) return;
+  box.innerHTML =
+    distributionMessages
+      .map((m) => `
+        <div class="decision-bubble ${m.role === "boss" ? "boss" : "brain"}">
+          <b>${m.role === "boss" ? "老板" : "主大脑"}</b>
+          <p>${esc(m.content)}</p>
+        </div>`)
+      .join("") || `<div class="empty-note">把项目文档或分发想法发给主大脑，它会先帮你审核是否适合开工。</div>`;
+  box.scrollTop = box.scrollHeight;
+}
+
+function renderDistributionPlan() {
+  const box = $("#distributionPlanBox");
+  if (!box) return;
+  if (!distributionPlan) {
+    box.innerHTML = `<div class="empty-note">先把项目文档发给主大脑审核</div>`;
+    return;
+  }
+  box.innerHTML = `
+    <div class="model-card decision-card">
+      <header><strong>${esc(distributionPlan.title || "项目拆解文件")}</strong><span class="chip green">待审</span></header>
+      <div class="sections">
+        ${sectionRows(distributionPlan, [
+          ["objective", "要完成什么"],
+          ["context", "项目依据"],
+          ["approach", "拆解方式"],
+          ["output_criteria", "交付标准"],
+          ["constraints", "边界"],
+          ["checkpoints", "回报节点"],
+        ])}
+      </div>
+    </div>`;
+}
+
+function renderDistributionChallenge() {
+  const box = $("#distributionChallengeBox");
+  if (!box) return;
+  if (!distributionChallenge) {
+    box.innerHTML = `<div class="empty-note">拆解文件生成后自动复核。</div>`;
+    return;
+  }
+  const list = (items) => (items || []).map((x) => `<li>${esc(x)}</li>`).join("") || "<li>无</li>";
+  box.innerHTML = `
+    <div class="challenge-box">
+      <div class="challenge-stance"><b>立场</b><span class="chip amber">${esc(distributionChallenge.stance || "未给出")}</span></div>
+      <h3>风险</h3><ul>${list(distributionChallenge.risks)}</ul>
+      <h3>遗漏</h3><ul>${list(distributionChallenge.omissions)}</ul>
+      <h3>建议</h3><ul>${list(distributionChallenge.suggestions)}</ul>
+    </div>`;
+}
+
+function setButtonBusy(btn, busy, label) {
+  if (!btn) return;
+  if (busy) {
+    if (!btn.dataset.originalText) btn.dataset.originalText = btn.textContent;
+    btn.textContent = label || "处理中...";
+    btn.disabled = true;
+    return;
+  }
+  btn.textContent = btn.dataset.originalText || btn.textContent;
+  btn.disabled = false;
+}
+
+function addPendingDecisionInput() {
+  const input = $("#decisionInput");
+  const text = input?.value.trim() || "";
+  if (!text) return false;
+  decisionMessages.push({ role: "boss", content: text });
+  input.value = "";
+  renderDecisionChat();
+  saveDecisionDraft();
+  return true;
+}
+
+function addPendingDistributionInput() {
+  const input = $("#distributionInput");
+  const text = input?.value.trim() || "";
+  if (!text) return false;
+  distributionMessages.push({ role: "boss", content: text });
+  input.value = "";
+  renderDistributionChat();
+  saveDistributionDraft();
+  return true;
+}
+
+function decisionPackageFromPlan(plan) {
+  return {
+    objective: `目标:${plan?.objective || ""}`,
+    context: `上下文:${plan?.context || ""}${plan?.approach ? `\n方案:${plan.approach}` : ""}`,
+    output_criteria: `产出标准:${plan?.output_criteria || ""}`,
+    constraints: `约束:${plan?.constraints || ""}`,
+    checkpoints: `回报节点:${plan?.checkpoints || ""}`,
+  };
+}
+
+function distributionPackageFromPlan(plan) {
+  return {
+    objective: `目标:${plan?.objective || ""}`,
+    context: `上下文:${plan?.context || ""}${plan?.approach ? `\n拆解方案:${plan.approach}` : ""}`,
+    output_criteria: `产出标准:${plan?.output_criteria || ""}`,
+    constraints: `约束:${plan?.constraints || ""}`,
+    checkpoints: `回报节点:${plan?.checkpoints || ""}`,
+  };
+}
+
+function formatDecisionPackage(pack) {
+  return [
+    pack.objective || "目标:",
+    "",
+    pack.context || "上下文:",
+    "",
+    pack.output_criteria || "产出标准:",
+    "",
+    pack.constraints || "约束:",
+    "",
+    pack.checkpoints || "回报节点:",
+  ].join("\n");
+}
+
+function parseDecisionPackage(raw) {
+  const text = String(raw || "").trim();
+  if (!text) return null;
+  if (text.startsWith("{")) return JSON.parse(text);
+  const labels = [
+    ["objective", "目标"],
+    ["context", "上下文"],
+    ["output_criteria", "产出标准"],
+    ["constraints", "约束"],
+    ["checkpoints", "回报节点"],
+  ];
+  const pack = {};
+  for (let i = 0; i < labels.length; i += 1) {
+    const [key, label] = labels[i];
+    const next = labels[i + 1]?.[1];
+    const start = text.search(new RegExp(`(^|\\n)${label}[:：]`));
+    if (start < 0) {
+      pack[key] = "";
+      continue;
+    }
+    const chunk = text.slice(start).replace(/^\n/, "");
+    let end = chunk.length;
+    if (next) {
+      const nextMatch = chunk.slice(1).search(new RegExp(`\\n${next}[:：]`));
+      if (nextMatch >= 0) end = nextMatch + 1;
+    }
+    pack[key] = chunk.slice(0, end).trim();
+  }
+  return pack;
+}
+
+function fillDecisionPackage(plan) {
+  const el = $("#decisionPackage");
+  if (!el || !plan) return;
+  el.value = formatDecisionPackage(decisionPackageFromPlan(plan));
+}
+
+function fillDistributionPackage(plan) {
+  const el = $("#distributionPackage");
+  if (!el || !plan) return;
+  el.value = formatDecisionPackage(distributionPackageFromPlan(plan));
+}
+
+function decisionDocMarkdown(pack, title = "项目文档") {
+  return `# ${title}
+
+${pack.objective || ""}
+
+${pack.context || ""}
+
+${pack.output_criteria || ""}
+
+${pack.constraints || ""}
+
+${pack.checkpoints || ""}
+`;
+}
+
+function currentDecisionPackageText() {
+  return $("#decisionPackage")?.value || "";
+}
+
+function currentDistributionPackageText() {
+  return $("#distributionPackage")?.value || "";
+}
+
+function saveDecisionDraft() {
+  try {
+    localStorage.setItem(
+      DECISION_DRAFT_KEY,
+      JSON.stringify({
+        messages: decisionMessages,
+        plan: decisionPlan,
+        challenge: decisionChallenge,
+        packageText: currentDecisionPackageText(),
+        savedAt: new Date().toISOString(),
+      }),
+    );
+  } catch (_) {}
+}
+
+function loadDecisionDraft() {
+  try {
+    const raw = localStorage.getItem(DECISION_DRAFT_KEY);
+    if (!raw) return;
+    const data = JSON.parse(raw);
+    decisionMessages = Array.isArray(data.messages) ? data.messages : [];
+    decisionPlan = data.plan && typeof data.plan === "object" ? data.plan : null;
+    decisionChallenge = data.challenge && typeof data.challenge === "object" ? data.challenge : null;
+    const el = $("#decisionPackage");
+    if (el) el.value = String(data.packageText || "");
+  } catch (_) {}
+}
+
+function clearDecisionDraft() {
+  try {
+    localStorage.removeItem(DECISION_DRAFT_KEY);
+  } catch (_) {}
+}
+
+function saveDistributionDraft() {
+  try {
+    localStorage.setItem(
+      DISTRIBUTION_DRAFT_KEY,
+      JSON.stringify({
+        messages: distributionMessages,
+        plan: distributionPlan,
+        challenge: distributionChallenge,
+        packageText: currentDistributionPackageText(),
+        savedAt: new Date().toISOString(),
+      }),
+    );
+  } catch (_) {}
+}
+
+function loadDistributionDraft() {
+  try {
+    const raw = localStorage.getItem(DISTRIBUTION_DRAFT_KEY);
+    if (!raw) return;
+    const data = JSON.parse(raw);
+    distributionMessages = Array.isArray(data.messages) ? data.messages : [];
+    distributionPlan = data.plan && typeof data.plan === "object" ? data.plan : null;
+    distributionChallenge = data.challenge && typeof data.challenge === "object" ? data.challenge : null;
+    const el = $("#distributionPackage");
+    if (el) el.value = String(data.packageText || "");
+  } catch (_) {}
+}
+
+function clearDistributionDraft() {
+  try {
+    localStorage.removeItem(DISTRIBUTION_DRAFT_KEY);
+  } catch (_) {}
+}
+
+async function buildDecisionChallenge() {
+  if (!decisionPlan) return;
+  decisionChallenge = null;
+  renderDecisionChallenge();
+  const box = $("#decisionChallengeBox");
+  if (box) box.innerHTML = `<div class="empty-note">挑战者正在审查...</div>`;
+  try {
+    const out = await api("/api/decision/challenge", { method: "POST", body: { project, plan: decisionPlan } });
+    decisionChallenge = out.challenge;
+  } catch (err) {
+    decisionChallenge = {
+      stance: "审查暂时失败",
+      risks: [err.message || String(err)],
+      omissions: [],
+      suggestions: ["v1 方案已经生成，可以先保存为文档；需要审查时再重试。"],
+    };
+  } finally {
+    renderDecisionChallenge();
+    saveDecisionDraft();
+  }
+}
+
+async function buildDistributionChallenge() {
+  if (!distributionPlan) return;
+  distributionChallenge = null;
+  renderDistributionChallenge();
+  const box = $("#distributionChallengeBox");
+  if (box) box.innerHTML = `<div class="empty-note">挑战者正在复核拆解文件...</div>`;
+  try {
+    const out = await api("/api/decision/challenge", { method: "POST", body: { project, plan: distributionPlan } });
+    distributionChallenge = out.challenge;
+  } catch (err) {
+    distributionChallenge = {
+      stance: "复核暂时失败",
+      risks: [err.message || String(err)],
+      omissions: [],
+      suggestions: ["拆解文件已经生成，可以先保存；需要复核时再重试。"],
+    };
+  } finally {
+    renderDistributionChallenge();
+    saveDistributionDraft();
+  }
+}
+
 function esc(v) {
   return String(v ?? "").replace(/[&<>"']/g, (c) =>
     ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#039;" }[c])
@@ -240,14 +754,14 @@ function plain(v) {
     .replace(/PM 汇总/g, "管家汇总")
     .replace(/skills\.json/gi, "资料文件")
     .replace(/\bPM\b/g, "项目管家")
-    .replace(/\bCursor\b/g, "后端同事")
-    .replace(/\bCodex\b/g, "前端同事")
+    .replace(/\bCursor\b/g, "后端程序员（Cursor）")
+    .replace(/\bCodex\b/g, "前端程序员（Codex）")
     .replace(/Claude GitHub skills/gi, "Claude 技能资料")
     .replace(/GitHub skills/gi, "开源技能资料")
     .replace(/\bskills\b/gi, "技能")
-    .replace(/Codex 前端/g, "前端同事")
-    .replace(/Cursor 后端/g, "后端同事")
-    .replace(/PM\/worker/g, "管家和执行同事")
+    .replace(/Codex 前端/g, "前端程序员（Codex）")
+    .replace(/Cursor 后端/g, "后端程序员（Cursor）")
+    .replace(/PM\/worker/g, "项目管家和执行同事")
     .replace(/\bworker\b/gi, "执行同事")
     .replace(/\bpending\b/gi, "等你确认")
     .replace(/\brunner exited\s*1\b/gi, "执行没有成功")
@@ -296,8 +810,8 @@ function humanMessage(m) {
     const event = kv["Codex 触发事件"] || "对话同步";
     const eventLabel = /stop|sessionend|对话同步/i.test(event) ? "完成了一轮对话" : "发来一条新同步";
     return {
-      title: "Codex 质检有新同步",
-      summary: `Codex 质检${eventLabel}。你可以交给项目管家处理，也可以先忽略。`,
+      title: "临时工（Codex）有新同步",
+      summary: `临时工（Codex）${eventLabel}。你可以交给临时工（Codex）处理，也可以先忽略。`,
       facts: [],
       detail: body,
     };
@@ -375,13 +889,14 @@ function resultCard(r) {
       : "";
   const bossActs =
     review === "pending"
-      ? `<div class="review-actions">
+      ? `<textarea class="result-comment" data-result-comment="${r.id}" rows="2" placeholder="退回时写给项目管家的修改意见，可选"></textarea>
+    <div class="review-actions">
       <button class="btn good" data-act="approve" data-kind="result" data-id="${r.id}" data-effective="${esc(claimed === "none" ? "pass" : claimed)}">通过</button>
       <button class="btn bad" data-act="reject" data-kind="result" data-id="${r.id}">退回</button>
     </div>`
       : review === "approved"
         ? `<div class="small muted">老板已通过 · ${esc(r.decided_at || "")}</div>`
-        : `<div class="small muted">老板退回 · ${esc(r.decided_at || "")}</div>`;
+        : `<div class="small muted">老板退回 · ${esc(r.decided_at || "")}${r.decision_note ? ` · ${esc(plain(r.decision_note))}` : ""}</div>`;
   const targetLine = esc(plain(r.task_title || r.gate_target || "验收"));
   return `<article class="rcard ${fail ? "fail" : ""} ${review === "pending" ? "pending" : ""}">
     <div class="r-task">${targetLine} · ${esc(who)}</div>
@@ -504,7 +1019,10 @@ function roleFlowCard(role, messages, results) {
   const waiting = related.filter((m) => m.status === "pending" || latestDelivery(m)?.status === "queued").length;
   const failed = related.filter((m) => latestDelivery(m)?.status === "failed").length;
   const last = related[0];
-  const produced = results.filter((r) => r.verifier === (role === "claude-pm" ? "codex-pm" : role === "codex-worker" ? "codex-fe" : "cursor-be"));
+  const produced = results.filter((r) => {
+    const verifier = role === "claude-pm" ? "codex-pm" : role === "codex-worker" ? "codex-fe" : role === "cursor-worker" ? "cursor-be" : role;
+    return r.verifier === verifier;
+  });
   const state = failed ? "有失败" : running ? "执行中" : waiting ? "等待中" : produced.length ? "有结果" : "待命";
   const cls = failed ? "red" : running ? "blue" : waiting ? "amber" : "green";
   return `<article class="flow-card">
@@ -577,7 +1095,7 @@ function renderBossOverview(gatePending, gateApproved, gateRejected, results) {
       </section>
       <aside class="overview-side">
         <div class="section-title"><h2>团队进展</h2></div>
-        ${["claude-pm", "codex-worker", "cursor-worker"].map((role) => roleFlowCard(role, messages, results)).join("")}
+        ${["claude-pm", "codex-worker", "cursor-worker", "hermes-worker", "kimi-worker"].map((role) => roleFlowCard(role, messages, results)).join("")}
       </aside>
     </div>`;
 }
@@ -594,8 +1112,8 @@ function renderBossGate(gatePending, gateApproved, gateRejected) {
 function renderBossWorkflow(gatePending, gateApproved, gateRejected, results) {
   const messages = [...gatePending, ...gateApproved, ...gateRejected].sort((a, b) => (b.id || 0) - (a.id || 0));
   $("#bossWorkflow").innerHTML = `
-    <div class="flow-grid">${["claude-pm", "codex-worker", "cursor-worker"].map((role) => roleFlowCard(role, messages, results)).join("")}</div>
-    <div class="section-title history-title"><h2>全部来往</h2><span>管家 / 前端 / 后端 / 老板</span></div>
+    <div class="flow-grid">${["claude-pm", "codex-worker", "cursor-worker", "hermes-worker", "kimi-worker"].map((role) => roleFlowCard(role, messages, results)).join("")}</div>
+    <div class="section-title history-title"><h2>全部来往</h2><span>项目管家 / 临时工 / 前端程序员 / 后端程序员 / 运营专家 / 设计师 / 老板</span></div>
     <div class="timeline">${messages.map(messageTimelineCard).join("") || `<div class="empty-note">暂无消息</div>`}</div>`;
 }
 
@@ -603,6 +1121,8 @@ const GROUP_ROLE_TO_GATE_ROLE = {
   "codex-pm": "claude-pm",
   "codex-fe": "codex-worker",
   "cursor-be": "cursor-worker",
+  "hermes-worker": "hermes-worker",
+  "kimi-worker": "kimi-worker",
   "codex-qa": "codex-qa",
 };
 
@@ -627,6 +1147,20 @@ function renderRoleWorkflow(section, role, state) {
   workflow.innerHTML = `
     <div class="section-title"><h2>最近进展</h2><span>${esc(workerLabel(gateRole))}</span></div>
     <div class="timeline">${messages.map(messageTimelineCard).join("") || `<div class="empty-note">暂无最近进展</div>`}</div>`;
+}
+
+function renderRoleDocs(section, docs) {
+  const box = section.querySelector(".role-docs");
+  if (!box) return;
+  const top = (docs || []).slice(0, 6);
+  box.innerHTML = `
+    <div class="section-title"><h2>可读项目文档</h2><span>${top.length} 个</span></div>
+    <div class="doc-list role-doc-list">
+      ${top.map((d) => `<article class="doc-item" data-path="${esc(d.path)}">
+        <div class="doc-title"><span>${esc(d.name)}</span><span class="chip ${chipForLabel(d.label)}">${esc(d.label)}</span></div>
+        <div class="doc-meta"><span class="chip">${esc(d.path)}</span></div>
+      </article>`).join("") || `<div class="empty-note">暂无项目文档</div>`}
+    </div>`;
 }
 
 function renderBossResultsView(pending, decided) {
@@ -682,11 +1216,13 @@ async function loadRole(section) {
   const role = section.dataset.role;
   const unreadBtn = section.querySelector(".role-tabs button.active[data-unread]");
   const unread = unreadBtn ? unreadBtn.dataset.unread === "true" : true;
-  const [data, state] = await Promise.all([
+  const [data, state, docsData] = await Promise.all([
     api(`/api/role-items?project=${encodeURIComponent(project)}&role=${encodeURIComponent(role)}&unread_only=${unread}`),
     api(`/api/boss/state?project=${encodeURIComponent(project)}`),
+    api("/api/docs"),
   ]);
   renderRoleWorkflow(section, role, state);
+  renderRoleDocs(section, docsData.docs || []);
   const html = [
     ...(data.reviews || []).map(roleInboxCard),
     ...(data.tasks || []).map(taskCard),
@@ -707,10 +1243,47 @@ async function loadDocs() {
   $("#docList").innerHTML = (data.docs || [])
     .map(
       (d) => `<article class="doc-item" data-path="${esc(d.path)}">
-        <div class="doc-title"><span>${esc(d.name)}</span><span class="chip ${chipForLabel(d.label)}">${esc(d.label)}</span></div>
-        <div class="doc-meta"><span class="chip">${esc(workerLabel(d.owner) || d.owner || "—")}</span></div></article>`
+        <div class="doc-title">
+          <span>${esc(d.name)}</span>
+          <span class="chip ${chipForLabel(d.label)}">${esc(d.label)}</span>
+        </div>
+        <div class="doc-meta">
+          <span class="chip">${esc(workerLabel(d.owner) || d.owner || "—")}</span>
+          <span class="muted small">${esc(d.path)}</span>
+        </div>
+        <div class="doc-actions">
+          <button class="btn bad doc-delete" type="button" data-delete-doc="${esc(d.path)}">删除</button>
+        </div>
+      </article>`
     )
     .join("") || `<div class="empty-note">无文档</div>`;
+}
+
+async function uploadProjectDocs() {
+  const input = $("#docsUploadInput");
+  const btn = $("#docsUploadSubmit");
+  const files = await readPickedFiles(input);
+  if (!files.length) {
+    toast("先选择本地文件");
+    return;
+  }
+  btn.disabled = true;
+  try {
+    const out = await api("/api/docs/upload", {
+      method: "POST",
+      body: {
+        files,
+        label: $("#docsUploadLabel")?.value || "同步中",
+        owner: "老板",
+      },
+    });
+    input.value = "";
+    updatePickedFileLabel(input);
+    toast(`已上传 ${out.saved?.length || 0} 个文档`);
+    await loadDocs();
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 async function loadDiscussions() {
@@ -724,6 +1297,14 @@ async function loadDiscussions() {
 }
 
 function mountPage(id) {
+  if (!$(`#${id}`)) id = "boss";
+  try {
+    localStorage.setItem(ACTIVE_PAGE_KEY, id);
+  } catch (_) {}
+  if (location.hash !== `#${id}`) {
+    history.replaceState(null, "", `${location.pathname}${location.search}#${id}`);
+  }
+  $$(".nav button").forEach((b) => b.classList.toggle("active", b.dataset.page === id));
   $$(".page.role-page").forEach((p) => {
     stopRolePoll(p.dataset.role);
   });
@@ -732,11 +1313,14 @@ function mountPage(id) {
   page.classList.add("active");
   if (id === "boss") page.innerHTML = PAGE_HTML.boss();
   else if (id === "discussion") page.innerHTML = PAGE_HTML.discussion();
+  else if (id === "distribution") page.innerHTML = PAGE_HTML.distribution();
   else if (id === "docs") page.innerHTML = PAGE_HTML.docs();
   else if (id === "pm") page.innerHTML = PAGE_HTML.role("项目管家", "角色 / 管家", "拆任务、挡住过程噪音、把最终结论交给老板");
-  else if (id === "cursor") page.innerHTML = PAGE_HTML.role("后端同事", "角色 / 后端", "整理数据、处理支撑工作、给出可检查结果");
-  else if (id === "frontend") page.innerHTML = PAGE_HTML.role("前端同事", "角色 / 前端", "把页面和交互做出来，给老板看得见的成品");
-  else if (id === "qa") page.innerHTML = PAGE_HTML.role("Codex 质检", "角色 / 质检", "临时测试 Codex 对话框自动同步");
+  else if (id === "cursor") page.innerHTML = PAGE_HTML.role("后端程序员（Cursor）", "角色 / 后端程序员", "整理数据、处理支撑工作、给出可检查结果");
+  else if (id === "frontend") page.innerHTML = PAGE_HTML.role("前端程序员（Codex）", "角色 / 前端程序员", "把页面和交互做出来，给老板看得见的成品");
+  else if (id === "hermes") page.innerHTML = PAGE_HTML.role("运营专家（Hermes）", "角色 / 运营专家", "接收消息、回复结果，先作为普通角色测试");
+  else if (id === "kimi") page.innerHTML = PAGE_HTML.role("设计师（Kimi）", "角色 / 设计师", "接收消息、回复结果，先作为普通角色测试");
+  else if (id === "qa") page.innerHTML = PAGE_HTML.role("临时工（Codex）", "角色 / 临时工", "临时测试 Codex 对话框自动同步");
   wirePage(id);
 }
 
@@ -747,12 +1331,13 @@ async function onBossClick(e) {
     const id = btn.dataset.id;
     const act = btn.dataset.act;
     if (kind === "result") {
+      const comment = document.querySelector(`textarea[data-result-comment="${id}"]`)?.value?.trim() || "";
       const body =
         act === "approve"
           ? { effective_test_status: btn.dataset.effective || "pass", decided_by: "you" }
-          : { decided_by: "you" };
-      await api(`/api/results/${id}/${act}`, { method: "POST", body });
-      toast(act === "approve" ? "结果已通过" : "结果已退回");
+          : { decided_by: "you", comment };
+      const out = await api(`/api/results/${id}/${act}`, { method: "POST", body });
+      toast(act === "approve" ? "结果已通过" : out.pm_message_id ? "已退回项目管家修改" : "结果已退回");
     } else if (kind === "gate_message") {
       await api(`/api/gate/messages/${id}/${act}`, { method: "POST", body: {} });
       toast(act === "approve" ? "已通过 · 同事会开始处理" : "已退回");
@@ -782,17 +1367,14 @@ function wirePage(id) {
       const target = $("#bossDispatchWorker").value;
       btn.disabled = true;
       try {
-        const out = await api("/api/gate/messages", {
-          method: "POST",
-          body: {
-            sender: "you",
-            target,
-            subject: subject || body.slice(0, 80),
-            body,
-            kind: "task",
-          },
-        });
+        const uploaded_files = await readPickedFiles($("#bossDispatchFileInput"));
+        const out = await sendGateTask({ target, subject, body, uploaded_files });
         if (ta) ta.value = "";
+        const files = $("#bossDispatchFileInput");
+        if (files) {
+          files.value = "";
+          updatePickedFileLabel(files);
+        }
         try {
           sessionStorage.removeItem(DISPATCH_DRAFT_KEY);
         } catch (_) {}
@@ -842,37 +1424,325 @@ function wirePage(id) {
     }
   }
   if (id === "discussion") {
-    $("#discSave").onclick = async () => {
-      const d = await api("/api/discussions", {
-        method: "POST",
-        body: { project, title: $("#discTitle").value, initial_note: $("#discNote").value, owner: "you" },
-      });
-      currentDiscussion = d.discussion_id;
-      toast("讨论已保存");
-      await loadDiscussions();
+    loadDecisionDraft();
+    renderDecisionChat();
+    renderDecisionPlan();
+    renderDecisionChallenge();
+    $("#decisionPackage")?.addEventListener("input", saveDecisionDraft);
+    $("#decisionReset").onclick = () => {
+      decisionMessages = [];
+      decisionPlan = null;
+      decisionChallenge = null;
+      $("#decisionInput").value = "";
+      $("#decisionPackage").value = "";
+      clearDecisionDraft();
+      renderDecisionChat();
+      renderDecisionPlan();
+      renderDecisionChallenge();
     };
-    $("#discNew").onclick = () => { currentDiscussion = null; };
-    $("#discList").onclick = (e) => {
-      const c = e.target.closest("[data-id]");
-      if (c) currentDiscussion = Number(c.dataset.id);
+    $("#decisionSend").onclick = async () => {
+      const input = $("#decisionInput");
+      const text = input.value.trim();
+      if (!text) return toast("先写一句你的想法");
+      const btn = $("#decisionSend");
+      setButtonBusy(btn, true, "主大脑思考中...");
+      decisionMessages.push({ role: "boss", content: text });
+      input.value = "";
+      renderDecisionChat();
+      saveDecisionDraft();
+      try {
+        const out = await api("/api/decision/reply", { method: "POST", body: { project, messages: decisionMessages } });
+        decisionMessages.push({ role: "brain", content: out.reply || "" });
+        renderDecisionChat();
+        saveDecisionDraft();
+      } catch (err) {
+        toast(err.message || String(err));
+      } finally {
+        setButtonBusy(btn, false);
+      }
     };
-    $("#discFinalize").onclick = async () => {
-      if (!currentDiscussion) return alert("先选择讨论");
-      await api(`/api/discussions/${currentDiscussion}/finalize`, {
-        method: "POST",
-        body: {
-          conclusion: $("#discConclusion").value,
-          doc_path: $("#discDocPath").value,
-          append_to_doc: true,
+    $("#decisionMakePlan").onclick = async () => {
+      addPendingDecisionInput();
+      if (!decisionMessages.length) return toast("先写一句你的想法");
+      const btn = $("#decisionMakePlan");
+      setButtonBusy(btn, true, "正在形成项目文档...");
+      const planBox = $("#decisionPlanBox");
+      if (planBox) planBox.innerHTML = `<div class="empty-note">主大脑正在整理项目文档...</div>`;
+      try {
+        const out = await api("/api/decision/plan", { method: "POST", body: { project, messages: decisionMessages } });
+        decisionPlan = out.plan;
+        renderDecisionPlan();
+        fillDecisionPackage(decisionPlan);
+        saveDecisionDraft();
+        setButtonBusy(btn, true, "挑战者审查中...");
+        await buildDecisionChallenge();
+        toast("项目文档已形成");
+      } catch (err) {
+        if (planBox) planBox.innerHTML = `<div class="empty-note">形成方案失败：${esc(err.message || String(err))}</div>`;
+        toast(err.message || String(err));
+      } finally {
+        setButtonBusy(btn, false);
+      }
+    };
+    $("#decisionAccept").onclick = () => {
+      if (!decisionPlan) return toast("先形成项目文档");
+      fillDecisionPackage(decisionPlan);
+      saveDecisionDraft();
+      toast("已采纳，可生成项目文档");
+    };
+    $("#decisionEditAccept").onclick = () => {
+      if (!decisionPlan) return toast("先形成项目文档");
+      fillDecisionPackage(decisionPlan);
+      saveDecisionDraft();
+      $("#decisionPackage").focus();
+      toast("可以直接修改小任务包");
+    };
+    $("#decisionRework").onclick = () => {
+      decisionPlan = null;
+      decisionChallenge = null;
+      $("#decisionPackage").value = "";
+      saveDecisionDraft();
+      renderDecisionPlan();
+      renderDecisionChallenge();
+      toast("已打回，继续和主大脑讨论");
+    };
+    const decisionSendPm = $("#decisionSendPm");
+    if (decisionSendPm) decisionSendPm.onclick = async () => {
+      const raw = $("#decisionPackage").value.trim();
+      if (!raw) return toast("先生成小任务包");
+      let pack;
+      try {
+        pack = parseDecisionPackage(raw);
+      } catch (_) {
+        return toast("小任务包格式没看懂");
+      }
+      const required = ["objective", "context", "output_criteria", "constraints", "checkpoints"];
+      const missing = required.filter((k) => !String(pack[k] || "").trim());
+      if (missing.length) return toast(`小任务包缺少: ${missing.join(", ")}`);
+      const body = JSON.stringify(pack, null, 2);
+      const subject = String(pack.objective || "决策会议小任务包").replace(/^目标[:：]?/, "").trim().slice(0, 80);
+      const btn = $("#decisionSendPm");
+      btn.disabled = true;
+      try {
+        const out = await sendGateTask({ target: "claude-pm", subject, body });
+        toast(`已发给项目管家 · 等你点头 #${out.id ?? out.message_id ?? "?"}`);
+        saveDecisionDraft();
+      } catch (err) {
+        toast(err.message || String(err));
+      } finally {
+        btn.disabled = false;
+      }
+    };
+    $("#decisionSaveDoc").onclick = async () => {
+      const raw = $("#decisionPackage").value.trim();
+      if (!raw) return toast("先生成小任务包");
+      let pack;
+      try {
+        pack = parseDecisionPackage(raw);
+      } catch (_) {
+        return toast("小任务包格式没看懂");
+      }
+      const required = ["objective", "context", "output_criteria", "constraints", "checkpoints"];
+      const missing = required.filter((k) => !String(pack[k] || "").trim());
+      if (missing.length) return toast(`小任务包缺少: ${missing.join(", ")}`);
+      const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\..+/, "").replace("T", "-");
+      const path = `docs/decision-meetings/${stamp}.md`;
+      const btn = $("#decisionSaveDoc");
+      btn.disabled = true;
+      try {
+        await api("/api/docs", {
+          method: "POST",
+          body: {
+            path,
+            content: decisionDocMarkdown(pack, "项目文档"),
+            mode: "overwrite",
+            label: "老板结论",
+            owner: "老板",
+          },
+        });
+        toast(`已生成文档: ${path}`);
+        saveDecisionDraft();
+      } catch (err) {
+        toast(err.message || String(err));
+      } finally {
+        btn.disabled = false;
+      }
+    };
+  }
+  if (id === "distribution") {
+    loadDistributionDraft();
+    renderDistributionChat();
+    renderDistributionPlan();
+    renderDistributionChallenge();
+    $("#distributionPackage")?.addEventListener("input", saveDistributionDraft);
+    $("#distributionReset").onclick = () => {
+      distributionMessages = [];
+      distributionPlan = null;
+      distributionChallenge = null;
+      $("#distributionInput").value = "";
+      $("#distributionPackage").value = "";
+      clearDistributionDraft();
+      renderDistributionChat();
+      renderDistributionPlan();
+      renderDistributionChallenge();
+    };
+    $("#distributionSend").onclick = async () => {
+      const input = $("#distributionInput");
+      const text = input.value.trim();
+      if (!text) return toast("先写项目文档或分发想法");
+      const btn = $("#distributionSend");
+      setButtonBusy(btn, true, "主大脑审核中...");
+      distributionMessages.push({ role: "boss", content: text });
+      input.value = "";
+      renderDistributionChat();
+      saveDistributionDraft();
+      try {
+        const out = await api("/api/decision/reply", { method: "POST", body: { project, messages: distributionMessages } });
+        distributionMessages.push({ role: "brain", content: out.reply || "" });
+        renderDistributionChat();
+        saveDistributionDraft();
+      } catch (err) {
+        toast(err.message || String(err));
+      } finally {
+        setButtonBusy(btn, false);
+      }
+    };
+    $("#distributionMakePlan").onclick = async () => {
+      addPendingDistributionInput();
+      if (!distributionMessages.length) return toast("先写项目文档或分发想法");
+      const btn = $("#distributionMakePlan");
+      setButtonBusy(btn, true, "正在生成拆解文件...");
+      const planBox = $("#distributionPlanBox");
+      if (planBox) planBox.innerHTML = `<div class="empty-note">主大脑正在审核项目文档并生成拆解文件...</div>`;
+      const messages = [
+        ...distributionMessages,
+        {
+          role: "boss",
+          content:
+            "请把上面的项目文档审核后，形成项目拆解文件。重点说明要拆成哪些工作、交给项目管家后如何分配、老板需要看哪些检查点。不要执行任务，只输出可审核的拆解文件。",
         },
-      });
-      toast("结论已写入");
+      ];
+      try {
+        const out = await api("/api/decision/plan", { method: "POST", body: { project, messages } });
+        distributionPlan = out.plan;
+        renderDistributionPlan();
+        fillDistributionPackage(distributionPlan);
+        saveDistributionDraft();
+        setButtonBusy(btn, true, "挑战者复核中...");
+        await buildDistributionChallenge();
+        toast("拆解文件已生成");
+      } catch (err) {
+        if (planBox) planBox.innerHTML = `<div class="empty-note">生成拆解文件失败：${esc(err.message || String(err))}</div>`;
+        toast(err.message || String(err));
+      } finally {
+        setButtonBusy(btn, false);
+      }
     };
-    loadDiscussions().catch((e) => toast(e.message));
+    $("#distributionAccept").onclick = () => {
+      if (!distributionPlan) return toast("先生成拆解文件");
+      fillDistributionPackage(distributionPlan);
+      saveDistributionDraft();
+      toast("审核通过，可发给项目管家");
+    };
+    $("#distributionEditAccept").onclick = () => {
+      if (!distributionPlan) return toast("先生成拆解文件");
+      fillDistributionPackage(distributionPlan);
+      saveDistributionDraft();
+      $("#distributionPackage").focus();
+      toast("可以直接修改拆解文件");
+    };
+    $("#distributionRework").onclick = () => {
+      distributionPlan = null;
+      distributionChallenge = null;
+      $("#distributionPackage").value = "";
+      saveDistributionDraft();
+      renderDistributionPlan();
+      renderDistributionChallenge();
+      toast("已打回，继续调整项目分发");
+    };
+    $("#distributionSaveDoc").onclick = async () => {
+      const raw = $("#distributionPackage").value.trim();
+      if (!raw) return toast("先生成拆解文件");
+      let pack;
+      try {
+        pack = parseDecisionPackage(raw);
+      } catch (_) {
+        return toast("拆解文件格式没看懂");
+      }
+      const required = ["objective", "context", "output_criteria", "constraints", "checkpoints"];
+      const missing = required.filter((k) => !String(pack[k] || "").trim());
+      if (missing.length) return toast(`拆解文件缺少: ${missing.join(", ")}`);
+      const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\..+/, "").replace("T", "-");
+      const path = `docs/project-distribution/${stamp}.md`;
+      const btn = $("#distributionSaveDoc");
+      setButtonBusy(btn, true, "正在保存...");
+      try {
+        await api("/api/docs", {
+          method: "POST",
+          body: {
+            path,
+            content: decisionDocMarkdown(pack, "项目拆解文件"),
+            mode: "overwrite",
+            label: "老板结论",
+            owner: "老板",
+          },
+        });
+        toast(`已保存拆解文件: ${path}`);
+        saveDistributionDraft();
+      } catch (err) {
+        toast(err.message || String(err));
+      } finally {
+        setButtonBusy(btn, false);
+      }
+    };
+    $("#distributionSendPm").onclick = async () => {
+      const raw = $("#distributionPackage").value.trim();
+      if (!raw) return toast("先生成拆解文件");
+      let pack;
+      try {
+        pack = parseDecisionPackage(raw);
+      } catch (_) {
+        return toast("拆解文件格式没看懂");
+      }
+      const required = ["objective", "context", "output_criteria", "constraints", "checkpoints"];
+      const missing = required.filter((k) => !String(pack[k] || "").trim());
+      if (missing.length) return toast(`拆解文件缺少: ${missing.join(", ")}`);
+      const body = [
+        "老板已经审核通过下面的项目拆解文件。请你先阅读，然后产出项目分配方案；老板同意后再开始执行。",
+        "",
+        JSON.stringify(pack, null, 2),
+      ].join("\n");
+      const subject = String(pack.objective || "项目拆解文件").replace(/^目标[:：]?/, "").trim().slice(0, 80);
+      const btn = $("#distributionSendPm");
+      setButtonBusy(btn, true, "正在发给项目管家...");
+      try {
+        const out = await sendGateTask({ target: "claude-pm", subject, body });
+        toast(`已发给项目管家 · 等你点头 #${out.id ?? out.message_id ?? "?"}`);
+        saveDistributionDraft();
+      } catch (err) {
+        toast(err.message || String(err));
+      } finally {
+        setButtonBusy(btn, false);
+      }
+    };
   }
   if (id === "docs") {
     $("#docsReload").onclick = () => loadDocs().catch((e) => toast(e.message));
+    const uploadInput = $("#docsUploadInput");
+    uploadInput?.addEventListener("change", () => updatePickedFileLabel(uploadInput));
+    $("#docsUploadSubmit").onclick = () => uploadProjectDocs().catch((e) => toast(e.message));
     $("#docList").onclick = async (e) => {
+      const del = e.target.closest("[data-delete-doc]");
+      if (del) {
+        e.stopPropagation();
+        const path = del.dataset.deleteDoc;
+        if (!confirm(`从文档区移除「${path}」？本地文件不会被删除。`)) return;
+        await api("/api/docs/delete", { method: "POST", body: { path } });
+        toast("已从文档区移除");
+        $("#docPreview").innerHTML = "选择左侧文档";
+        await loadDocs();
+        return;
+      }
       const item = e.target.closest("[data-path]");
       if (!item) return;
       $$("#docList .doc-item").forEach((x) => x.classList.remove("active"));
@@ -882,10 +1752,42 @@ function wirePage(id) {
     };
     loadDocs().catch((e) => toast(e.message));
   }
-  if (["pm", "cursor", "frontend", "qa"].includes(id)) {
+  if (["pm", "cursor", "frontend", "hermes", "kimi", "qa"].includes(id)) {
     const page = $(`#${id}`);
     const role = page.dataset.role;
+    const gateRole = GROUP_ROLE_TO_GATE_ROLE[role] || role;
     const reload = () => loadRole(page).catch((e) => toast(e.message));
+    const fileInput = page.querySelector(".role-dispatch-file");
+    fileInput?.addEventListener("change", () => updatePickedFileLabel(fileInput));
+    const submit = page.querySelector(".role-dispatch-submit");
+    if (submit) {
+      submit.onclick = async () => {
+        const textEl = page.querySelector(".role-dispatch-text");
+        const text = textEl?.value.trim() || "";
+        if (!text) {
+          toast("请填写任务内容");
+          textEl?.focus();
+          return;
+        }
+        const firstLine = text.split(/\n/)[0]?.trim() || "";
+        submit.disabled = true;
+        try {
+          const uploaded_files = await readPickedFiles(fileInput);
+          const out = await sendGateTask({ target: gateRole, subject: firstLine, body: text, uploaded_files });
+          if (textEl) textEl.value = "";
+          if (fileInput) {
+            fileInput.value = "";
+            updatePickedFileLabel(fileInput);
+          }
+          toast(`已发给${workerLabel(gateRole)} · 等你点头 #${out.id ?? out.message_id ?? "?"}`);
+          await reload();
+        } catch (err) {
+          toast(err.message || String(err));
+        } finally {
+          submit.disabled = false;
+        }
+      };
+    }
     page.querySelector(".role-tabs").onclick = async (e) => {
       const b = e.target.closest("button[data-unread]");
       if (!b) return;
@@ -903,6 +1805,12 @@ function wirePage(id) {
         body: { project, role, item_type: read.dataset.read, item_id: Number(read.dataset.id) },
       });
       await reload();
+    };
+    page.querySelector(".role-docs").onclick = async (e) => {
+      const item = e.target.closest("[data-path]");
+      if (!item) return;
+      const d = await api(`/api/docs/read?path=${encodeURIComponent(item.dataset.path)}`);
+      toast(`文档: ${d.path}`);
     };
     startRolePoll(page);
     reload();
@@ -934,10 +1842,23 @@ function startRolePoll(section) {
 
 $$(".nav button").forEach((btn) => {
   btn.addEventListener("click", () => {
-    $$(".nav button").forEach((b) => b.classList.remove("active"));
-    btn.classList.add("active");
     mountPage(btn.dataset.page);
   });
 });
 
-mountPage("boss");
+function initialPage() {
+  const fromHash = location.hash.replace(/^#/, "");
+  if (fromHash && $(`#${fromHash}`)) return fromHash;
+  try {
+    const saved = localStorage.getItem(ACTIVE_PAGE_KEY);
+    if (saved && $(`#${saved}`)) return saved;
+  } catch (_) {}
+  return "boss";
+}
+
+window.addEventListener("hashchange", () => {
+  const id = location.hash.replace(/^#/, "");
+  if (id && $(`#${id}`)) mountPage(id);
+});
+
+mountPage(initialPage());

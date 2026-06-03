@@ -14,23 +14,31 @@
       <div><strong>Think 工作台</strong><span>角色化指挥 · 按结果验收</span></div>
     </div>
     <nav class="nav" aria-label="主导航">
+      <div class="nav-group-label">项目管理区</div>
       <button data-page="boss" class="active"><span class="ico">B</span>老板</button>
-      <button data-page="discussion"><span class="ico">D</span>讨论区</button>
+      <button data-page="discussion"><span class="ico">D</span>项目讨论</button>
+      <button data-page="distribution"><span class="ico">S</span>项目分发</button>
       <button data-page="docs"><span class="ico">M</span>项目文档</button>
+      <div class="nav-group-label">项目执行</div>
       <button data-page="pm"><span class="ico">P</span>项目管家</button>
-      <button data-page="cursor"><span class="ico">C</span>后端同事</button>
-      <button data-page="frontend"><span class="ico">F</span>前端同事</button>
-      <button data-page="qa"><span class="ico">Q</span>Codex 质检</button>
+      <button data-page="cursor"><span class="ico">C</span>后端程序员（Cursor）</button>
+      <button data-page="frontend"><span class="ico">F</span>前端程序员（Codex）</button>
+      <button data-page="hermes"><span class="ico">H</span>运营专家（Hermes）</button>
+      <button data-page="kimi"><span class="ico">K</span>设计师（Kimi）</button>
+      <button data-page="qa"><span class="ico">Q</span>临时工（Codex）</button>
     </nav>
     <div class="side-note">这里是唯一老板入口。所有开工和验收都先到你这里。</div>
   </aside>
   <main class="main">
     <section id="boss" class="page active"></section>
     <section id="discussion" class="page"></section>
+    <section id="distribution" class="page"></section>
     <section id="docs" class="page"></section>
     <section id="pm" class="page role-page" data-role="codex-pm"></section>
     <section id="cursor" class="page role-page" data-role="cursor-be"></section>
     <section id="frontend" class="page role-page" data-role="codex-fe"></section>
+    <section id="hermes" class="page role-page" data-role="hermes-worker"></section>
+    <section id="kimi" class="page role-page" data-role="kimi-worker"></section>
     <section id="qa" class="page role-page" data-role="codex-qa"></section>
   </main>
 </div>
